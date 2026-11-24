@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(u32, "version_patch", @intCast(version.patch));
 
     const mod = b.addModule("libpanto", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("src/abi.zig"),
         .target = target,
         .optimize = optimize,
     });

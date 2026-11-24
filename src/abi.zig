@@ -1,4 +1,4 @@
-//! By convention, root.zig is the root source file when making a package.
+//! This module contains C ABI exported functions and types. Everything in here must match include/panto.h
 const std = @import("std");
 const build_options = @import("build_options");
 
