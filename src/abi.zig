@@ -1,63 +1,18 @@
 //! This module contains C ABI exported functions and types. Everything in here must match include/panto.h
 const std = @import("std");
 const build_options = @import("build_options");
+const types = @import("abi_types.zig");
+const ctelib = @import("cte.zig");
+const writerlib = @import("writer.zig");
 
-pub const PantoStatus = enum(u32) {
-    ok = 0,
-    err_invalid_arg = 1,
-    err_abi_mismatch = 2,
-    err_oom = 3,
-    err_syntax = 4,
-    err_limit_exceeded = 5,
-    err_unsupported_encoding = 6,
-    err_invalid_header = 7,
-    err_invalid_state = 8,
-    err_not_found = 9,
-    err_out_of_range = 10,
-    err_boundary_collision = 11,
-    err_encoding_violation = 12,
-    err_io = 13,
-    _,
-};
-
-pub const PantoSlice = extern struct {
-    ptr: ?[*]const u8,
-    len: usize,
-};
-
-pub const PantoBytes = extern struct {
-    ptr: ?[*]u8,
-    len: usize,
-};
-
-pub const PantoSpan = extern struct {
-    offset: usize,
-    len: usize,
-    valid: bool,
-};
-
-pub const PantoError = extern struct {
-    struct_size: u32,
-    code: PantoStatus,
-    byte_offset: usize,
-    line: u32,
-    column: u32,
-    message: [256]u8,
-};
-
-pub const PantoAllocator = extern struct {
-    struct_size: u32,
-    ctx: ?*anyopaque,
-    alloc: ?*const fn (ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque,
-    realloc: ?*const fn (ctx: ?*anyopaque, ptr: ?*anyopaque, new_size: usize) callconv(.c) ?*anyopaque,
-    free: ?*const fn (ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void,
-};
-
-pub const PantoWriter = extern struct {
-    struct_size: u32,
-    ctx: ?*anyopaque,
-    write: ?*const fn (ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus,
-};
+pub const PantoStatus = types.PantoStatus;
+pub const PantoCTE = types.PantoCTE;
+pub const PantoSlice = types.PantoSlice;
+pub const PantoBytes = types.PantoBytes;
+pub const PantoSpan = types.PantoSpan;
+pub const PantoError = types.PantoError;
+pub const PantoAllocator = types.PantoAllocator;
+pub const PantoWriter = types.PantoWriter;
 
 export fn panto_version() [*:0]const u8 {
     return build_options.version_string.ptr;
@@ -118,6 +73,75 @@ export fn panto_bytes_free(allocator: ?*const PantoAllocator, bytes: PantoBytes)
     } else {
         std.heap.smp_allocator.free(ptr[0..bytes.len]);
     }
+}
+
+export fn panto_cte_decode_to_writer(cte: PantoCTE, input: PantoSlice, writer: PantoWriter, err: ?*PantoError) PantoStatus {
+    if (err) |e| {
+        if (e.struct_size != @sizeOf(PantoError)) {
+            return .err_abi_mismatch;
+        }
+        // clear error so that it can't be reused between calls.
+        panto_error_init(e);
+    }
+
+    var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
+    };
+
+    const s = input.toSlice() orelse return setError(err, PantoStatus.err_invalid_arg, "input slice pointer cannot be null");
+    const res = ctelib.decode(cte, s, &w);
+
+    if (res) |_| {
+        return PantoStatus.ok;
+    } else |e| {
+        return switch (e) {
+            error.UnsupportedEncoding => setError(err, PantoStatus.err_unsupported_encoding, "unsupported encoding"),
+            error.WriteFailed => setError(err, w.last_status, "write callback failed"),
+        };
+    }
+}
+
+export fn panto_cte_encode_to_writer(cte: PantoCTE, input: PantoSlice, writer: PantoWriter, err: ?*PantoError) PantoStatus {
+    if (err) |e| {
+        if (e.struct_size != @sizeOf(PantoError)) {
+            return .err_abi_mismatch;
+        }
+        // clear error so that it can't be reused between calls.
+        panto_error_init(e);
+    }
+
+    var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
+    };
+
+    const s = input.toSlice() orelse return setError(err, PantoStatus.err_invalid_arg, "input slice pointer cannot be null");
+    const res = ctelib.encode(cte, s, &w);
+
+    if (res) |_| {
+        return PantoStatus.ok;
+    } else |e| {
+        return switch (e) {
+            error.UnsupportedEncoding => setError(err, PantoStatus.err_unsupported_encoding, "unsupported encoding"),
+            error.WriteFailed => setError(err, w.last_status, "write callback failed"),
+        };
+    }
+}
+
+fn setError(err: ?*PantoError, code: PantoStatus, msg: []const u8) PantoStatus {
+    if (err) |e| {
+        if (e.struct_size == @sizeOf(PantoError)) {
+            e.code = code;
+            e.line = 0;
+            e.column = 0;
+            e.byte_offset = std.math.maxInt(usize);
+            e.message = @splat(0);
+            const n = @min(msg.len, e.message.len - 1);
+            @memcpy(e.message[0..n], msg[0..n]);
+        }
+    }
+    return code;
 }
 
 test "PantoStatus layout and values" {
@@ -271,6 +295,149 @@ test "panto_bytes_free" {
     try std.testing.expectEqual(@as(usize, 1), mock.call_count);
 }
 
+test "panto_cte_decode_to_writer" {
+    const MockSink = struct {
+        buf: [64]u8 = @splat(0),
+        len: usize = 0,
+        next_status: PantoStatus = .ok,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.next_status != .ok) return self.next_status;
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+
+        fn pantoWriter(self: *@This()) PantoWriter {
+            return .{
+                .struct_size = @sizeOf(PantoWriter),
+                .ctx = self,
+                .write = &writeCb,
+            };
+        }
+    };
+
+    var sink = MockSink{};
+    const payload = [_]u8{ 0x00, 'a', 'b', 0xFF };
+    const slice: PantoSlice = .{ .ptr = &payload, .len = payload.len };
+
+    // Success with err == null
+    try std.testing.expectEqual(PantoStatus.ok, panto_cte_decode_to_writer(.cte_binary, slice, sink.pantoWriter(), null));
+    try std.testing.expectEqualSlices(u8, &payload, sink.buf[0..sink.len]);
+
+    // Empty slice with null ptr succeeds and clears stale error
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+    err.code = .err_syntax;
+    err.message[0] = 'X';
+    try std.testing.expectEqual(PantoStatus.ok, panto_cte_decode_to_writer(.cte_binary, .{ .ptr = null, .len = 0 }, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.ok, err.code);
+    try std.testing.expectEqual(@as(u8, 0), err.message[0]);
+
+    // Bad err.struct_size -> err_abi_mismatch (without touching err)
+    var bad_err: PantoError = undefined;
+    bad_err.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_cte_decode_to_writer(.cte_binary, slice, sink.pantoWriter(), &bad_err));
+
+    // Bad writer.struct_size -> err_abi_mismatch
+    var bad_writer = sink.pantoWriter();
+    bad_writer.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_cte_decode_to_writer(.cte_binary, slice, bad_writer, &err));
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, err.code);
+
+    // Null writer.write -> err_invalid_arg
+    var null_writer = sink.pantoWriter();
+    null_writer.write = null;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_cte_decode_to_writer(.cte_binary, slice, null_writer, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, err.code);
+
+    // Null input.ptr with non-zero len -> err_invalid_arg
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_cte_decode_to_writer(.cte_binary, .{ .ptr = null, .len = 4 }, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, err.code);
+
+    // Unsupported CTE -> err_unsupported_encoding
+    try std.testing.expectEqual(PantoStatus.err_unsupported_encoding, panto_cte_decode_to_writer(.cte_unknown, slice, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.err_unsupported_encoding, err.code);
+
+    // Writer callback failure propagates callback status
+    sink.next_status = .err_io;
+    try std.testing.expectEqual(PantoStatus.err_io, panto_cte_decode_to_writer(.cte_binary, slice, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.err_io, err.code);
+}
+
+test "panto_cte_encode_to_writer" {
+    const MockSink = struct {
+        buf: [64]u8 = @splat(0),
+        len: usize = 0,
+        next_status: PantoStatus = .ok,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.next_status != .ok) return self.next_status;
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+
+        fn pantoWriter(self: *@This()) PantoWriter {
+            return .{
+                .struct_size = @sizeOf(PantoWriter),
+                .ctx = self,
+                .write = &writeCb,
+            };
+        }
+    };
+
+    var sink = MockSink{};
+    const payload = [_]u8{ 0x00, 'a', 'b', 0xFF };
+    const slice: PantoSlice = .{ .ptr = &payload, .len = payload.len };
+
+    // Success with err == null
+    try std.testing.expectEqual(PantoStatus.ok, panto_cte_encode_to_writer(.cte_binary, slice, sink.pantoWriter(), null));
+    try std.testing.expectEqualSlices(u8, &payload, sink.buf[0..sink.len]);
+
+    // Empty slice with null ptr succeeds and clears stale error
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+    err.code = .err_syntax;
+    err.message[0] = 'X';
+    try std.testing.expectEqual(PantoStatus.ok, panto_cte_encode_to_writer(.cte_binary, .{ .ptr = null, .len = 0 }, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.ok, err.code);
+    try std.testing.expectEqual(@as(u8, 0), err.message[0]);
+
+    // Bad err.struct_size -> err_abi_mismatch
+    var bad_err: PantoError = undefined;
+    bad_err.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_cte_encode_to_writer(.cte_binary, slice, sink.pantoWriter(), &bad_err));
+
+    // Bad writer.struct_size -> err_abi_mismatch
+    var bad_writer = sink.pantoWriter();
+    bad_writer.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_cte_encode_to_writer(.cte_binary, slice, bad_writer, &err));
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, err.code);
+
+    // Null writer.write -> err_invalid_arg
+    var null_writer = sink.pantoWriter();
+    null_writer.write = null;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_cte_encode_to_writer(.cte_binary, slice, null_writer, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, err.code);
+
+    // Null input.ptr with non-zero len -> err_invalid_arg
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_cte_encode_to_writer(.cte_binary, .{ .ptr = null, .len = 4 }, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, err.code);
+
+    // Unsupported CTE -> err_unsupported_encoding
+    try std.testing.expectEqual(PantoStatus.err_unsupported_encoding, panto_cte_encode_to_writer(.cte_unknown, slice, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.err_unsupported_encoding, err.code);
+
+    // Writer callback failure propagates callback status
+    sink.next_status = .err_io;
+    try std.testing.expectEqual(PantoStatus.err_io, panto_cte_encode_to_writer(.cte_binary, slice, sink.pantoWriter(), &err));
+    try std.testing.expectEqual(PantoStatus.err_io, err.code);
+}
+
 test {
     _ = @import("writer.zig");
+    _ = @import("cte.zig");
 }

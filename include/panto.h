@@ -72,6 +72,20 @@ enum {
     PANTO_ERR_IO                   = 13u  /* reader/writer callback returned an error */
 };
 
+/**
+ * Content-Transfer-Encoding (RFC 2045 Section 6).
+ */
+typedef uint32_t panto_cte_t;
+enum {
+    PANTO_CTE_AUTO             = 0u, /* pick RFC-compliant encoding automatically on write */
+    PANTO_CTE_7BIT             = 1u,
+    PANTO_CTE_8BIT             = 2u,
+    PANTO_CTE_BINARY           = 3u,
+    PANTO_CTE_QUOTED_PRINTABLE = 4u,
+    PANTO_CTE_BASE64           = 5u,
+    PANTO_CTE_UNKNOWN          = 6u  /* non-standard/x-token CTE preserved losslessly */
+};
+
 /* ========================================================================= *
  *  Fundamental Value Types                                                  *
  * ========================================================================= */
@@ -163,6 +177,22 @@ PANTO_API const char *panto_status_string(panto_status_t code);
  * Safe to call with bytes.ptr == NULL.
  */
 PANTO_API void panto_bytes_free(const panto_allocator_t *allocator, panto_bytes_t bytes);
+
+/* ========================================================================= *
+ *  Stateless Content-Transfer-Encoding Codecs                               *
+ * ========================================================================= */
+
+/** Decode raw transfer-encoded bytes using `cte` and stream output to `writer`. */
+PANTO_API panto_status_t panto_cte_decode_to_writer(panto_cte_t cte,
+                                                    panto_slice_t input,
+                                                    panto_writer_t writer,
+                                                    panto_error_t *err);
+
+/** Encode raw payload bytes using `cte` (e.g. 76-col wrapped base64 / binary QP) to `writer`. */
+PANTO_API panto_status_t panto_cte_encode_to_writer(panto_cte_t cte,
+                                                    panto_slice_t input,
+                                                    panto_writer_t writer,
+                                                    panto_error_t *err);
 
 #ifdef __cplusplus
 }

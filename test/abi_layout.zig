@@ -6,20 +6,20 @@ test "C ABI: panto_status_t matches PantoStatus" {
     try std.testing.expectEqual(@sizeOf(c.panto_status_t), @sizeOf(abi.PantoStatus));
     try std.testing.expectEqual(@alignOf(c.panto_status_t), @alignOf(abi.PantoStatus));
 
-    try std.testing.expectEqual(@as(u32, c.PANTO_OK), @intFromEnum(abi.PantoStatus.ok));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_INVALID_ARG), @intFromEnum(abi.PantoStatus.err_invalid_arg));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_ABI_MISMATCH), @intFromEnum(abi.PantoStatus.err_abi_mismatch));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_OOM), @intFromEnum(abi.PantoStatus.err_oom));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_SYNTAX), @intFromEnum(abi.PantoStatus.err_syntax));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_LIMIT_EXCEEDED), @intFromEnum(abi.PantoStatus.err_limit_exceeded));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_UNSUPPORTED_ENCODING), @intFromEnum(abi.PantoStatus.err_unsupported_encoding));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_INVALID_HEADER), @intFromEnum(abi.PantoStatus.err_invalid_header));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_INVALID_STATE), @intFromEnum(abi.PantoStatus.err_invalid_state));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_NOT_FOUND), @intFromEnum(abi.PantoStatus.err_not_found));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_OUT_OF_RANGE), @intFromEnum(abi.PantoStatus.err_out_of_range));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_BOUNDARY_COLLISION), @intFromEnum(abi.PantoStatus.err_boundary_collision));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_ENCODING_VIOLATION), @intFromEnum(abi.PantoStatus.err_encoding_violation));
-    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_IO), @intFromEnum(abi.PantoStatus.err_io));
+    try std.testing.expectEqual(@as(u32, c.PANTO_OK), @backingInt(abi.PantoStatus.ok));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_INVALID_ARG), @backingInt(abi.PantoStatus.err_invalid_arg));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_ABI_MISMATCH), @backingInt(abi.PantoStatus.err_abi_mismatch));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_OOM), @backingInt(abi.PantoStatus.err_oom));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_SYNTAX), @backingInt(abi.PantoStatus.err_syntax));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_LIMIT_EXCEEDED), @backingInt(abi.PantoStatus.err_limit_exceeded));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_UNSUPPORTED_ENCODING), @backingInt(abi.PantoStatus.err_unsupported_encoding));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_INVALID_HEADER), @backingInt(abi.PantoStatus.err_invalid_header));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_INVALID_STATE), @backingInt(abi.PantoStatus.err_invalid_state));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_NOT_FOUND), @backingInt(abi.PantoStatus.err_not_found));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_OUT_OF_RANGE), @backingInt(abi.PantoStatus.err_out_of_range));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_BOUNDARY_COLLISION), @backingInt(abi.PantoStatus.err_boundary_collision));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_ENCODING_VIOLATION), @backingInt(abi.PantoStatus.err_encoding_violation));
+    try std.testing.expectEqual(@as(u32, c.PANTO_ERR_IO), @backingInt(abi.PantoStatus.err_io));
 }
 
 test "C ABI: panto_slice_t matches PantoSlice" {
@@ -92,4 +92,17 @@ test "C ABI: panto_writer_t matches PantoWriter" {
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_writer_t, "struct_size")), @sizeOf(@FieldType(abi.PantoWriter, "struct_size")));
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_writer_t, "ctx")), @sizeOf(@FieldType(abi.PantoWriter, "ctx")));
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_writer_t, "write")), @sizeOf(@FieldType(abi.PantoWriter, "write")));
+}
+
+test "C ABI: panto_cte_t matches PantoCTE" {
+    try std.testing.expectEqual(@sizeOf(c.panto_cte_t), @sizeOf(abi.PantoCTE));
+    try std.testing.expectEqual(@alignOf(c.panto_cte_t), @alignOf(abi.PantoCTE));
+
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_AUTO), @backingInt(abi.PantoCTE.cte_auto));
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_7BIT), @backingInt(abi.PantoCTE.cte_7bit));
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_8BIT), @backingInt(abi.PantoCTE.cte_8bit));
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_BINARY), @backingInt(abi.PantoCTE.cte_binary));
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_QUOTED_PRINTABLE), @backingInt(abi.PantoCTE.cte_quoted_printable));
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_BASE64), @backingInt(abi.PantoCTE.cte_base64));
+    try std.testing.expectEqual(@as(u32, c.PANTO_CTE_UNKNOWN), @backingInt(abi.PantoCTE.cte_unknown));
 }
