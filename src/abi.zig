@@ -270,3 +270,7 @@ test "panto_bytes_free" {
     panto_bytes_free(&no_free_alloc, .{ .ptr = &dummy, .len = dummy.len });
     try std.testing.expectEqual(@as(usize, 1), mock.call_count);
 }
+
+test {
+    _ = @import("writer.zig");
+}
