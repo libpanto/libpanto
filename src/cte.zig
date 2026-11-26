@@ -11,13 +11,13 @@ const Error = error{
 
 pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
     switch (cte) {
+        .cte_auto => try encode(selectAuto(input), input, w),
         .cte_binary => try w.writeAll(input),
         .cte_7bit => {
             try validate_7bit_or_8bit_input(input, 0x7f);
             try w.writeAll(input);
         },
         .cte_8bit => {
-            // when decoding the input my not be 100% RFC complient, that's we hy set lenine linefeed
             try validate_7bit_or_8bit_input(input, 0xff);
             try w.writeAll(input);
         },
@@ -35,11 +35,11 @@ pub fn decode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
     switch (cte) {
         .cte_binary => try w.writeAll(input),
         .cte_7bit => {
-            // when decoding 7bit it's contents are passthrough even if they may not be RFC compliant.
+            // When decoding 7bit, contents pass through verbatim even if not strictly RFC-compliant.
             try w.writeAll(input);
         },
         .cte_8bit => {
-            // when decoding 8bit it's contents are passthrough even if they may not be RFC compliant.
+            // When decoding 8bit, contents pass through verbatim even if not strictly RFC-compliant.
             try w.writeAll(input);
         },
         .cte_base64 => {
@@ -50,6 +50,76 @@ pub fn decode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
         },
         else => return Error.UnsupportedEncoding,
     }
+}
+
+/// Selects an RFC-compliant encoding automatically among 7bit, quoted-printable, and base64.
+/// 8bit and binary are never selected automatically due to 7-bit SMTP gateway limitations;
+/// callers that want 8bit or binary must pass those encodings explicitly.
+///
+/// Heuristics:
+/// - NUL byte present: use base64.
+/// - Valid 7bit (no NUL, no bytes > 0x7F, no bare CR/LF, and lines <= 998): use 7bit.
+/// - Otherwise compare estimated encoded sizes of quoted-printable and base64; prefer the smaller one.
+pub fn selectAuto(input: []const u8) types.PantoCTE {
+    var valid_7bit = true;
+    var line_len: usize = 0;
+    var escaped: usize = 0;
+
+    var i: usize = 0;
+    while (i < input.len) {
+        const b = input[i];
+
+        if (b == 0) {
+            return .cte_base64;
+        }
+
+        if (b == '\r') {
+            if (i + 1 < input.len and input[i + 1] == '\n') {
+                line_len = 0;
+                i += 2;
+                continue;
+            }
+            valid_7bit = false;
+            escaped += 1;
+            i += 1;
+            continue;
+        }
+
+        if (b == '\n') {
+            valid_7bit = false;
+            escaped += 1;
+            i += 1;
+            continue;
+        }
+
+        if (b > 0x7f) {
+            valid_7bit = false;
+        }
+
+        line_len += 1;
+        if (line_len > 998) {
+            valid_7bit = false;
+        }
+
+        const is_qp_literal = (b >= 33 and b <= 126 and b != '=') or b == ' ' or b == '\t';
+        if (!is_qp_literal) {
+            escaped += 1;
+        }
+
+        i += 1;
+    }
+
+    if (valid_7bit) {
+        return .cte_7bit;
+    }
+
+    // QP size ~= len + 2*escaped; Base64 size ~= 4/3 * len.
+    // len + 2*escaped <= 4/3 * len  <=>  6 * escaped <= len.
+    if (escaped <= input.len / 6) {
+        return .cte_quoted_printable;
+    }
+
+    return .cte_base64;
 }
 
 fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
@@ -227,7 +297,7 @@ fn encodeBase64(input: []const u8, w: *writer.Writer) Error!void {
 }
 
 fn decodeCleanChunk(chunk: []const u8, w: *writer.Writer) Error!void {
-    // TODO 4906 here much match 4086 in decodeBase64.
+    // TODO: 4096 here must match the clean buffer size in decodeBase64.
     var out: [4096 / 4 * 3]u8 = undefined;
     const dec_len = std.base64.standard.Decoder.calcSizeForSlice(chunk) catch {
         return Error.InvalidSyntax;
@@ -240,8 +310,8 @@ fn decodeCleanChunk(chunk: []const u8, w: *writer.Writer) Error!void {
 }
 
 fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
-    // need to strip \r\n and \t.
-    // must be multiple of 4 so that decoded correctly decodes entire stream.
+    // Strip whitespace (\r, \n, \t, and ' ').
+    // Buffer size must be a multiple of 4 so chunked decoding aligns with 4-char Base64 groups.
     var clean: [4096]u8 = undefined;
     var p: usize = 0;
     var saw_padding = false;
@@ -273,9 +343,8 @@ fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
 }
 
 fn validate_7bit_or_8bit_input(input: []const u8, max_byte: u8) Error!void {
-    // Assumes that we're sending full buffer to the writer, not a chunk
-    // If chunk is sent, we need to track previous chunk to see if it exeeds
-    // 998 char line limit per RFC.
+    // Assumes the full buffer is passed at once rather than streamed in chunks.
+    // If streamed in chunks later, track line_len across chunks for the 998-octet RFC limit.
     var line_len: usize = 0;
     var i: usize = 0;
     while (i < input.len) {
@@ -678,4 +747,39 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
     var large_dec_w = try writer.Writer.init(large_dec_sink.pantoWriter());
     try decode(.cte_quoted_printable, large_enc_sink.written(), &large_dec_w);
     try std.testing.expectEqualSlices(u8, &large_in, large_dec_sink.written());
+}
+
+test "cte selectAuto picks 7bit, quoted-printable, or base64" {
+    // Empty and valid 7bit ASCII with CRLF -> cte_7bit
+    try std.testing.expectEqual(types.PantoCTE.cte_7bit, selectAuto(""));
+    try std.testing.expectEqual(types.PantoCTE.cte_7bit, selectAuto("Hello, world!\r\nSecond line.\r\n"));
+
+    // Unix LF text, mostly-ASCII UTF-8, and >998-char ASCII lines -> cte_quoted_printable
+    try std.testing.expectEqual(types.PantoCTE.cte_quoted_printable, selectAuto("Hello, world!\nSecond line.\n"));
+    try std.testing.expectEqual(types.PantoCTE.cte_quoted_printable, selectAuto("<html><body>Caf\xc3\xa9 menu</body></html>\r\n"));
+    const long_ascii: [1000]u8 = @splat('a');
+    try std.testing.expectEqual(types.PantoCTE.cte_quoted_printable, selectAuto(&long_ascii));
+
+    // Binary with NUL or dense non-ASCII bytes -> cte_base64
+    try std.testing.expectEqual(types.PantoCTE.cte_base64, selectAuto("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+    const dense_binary: [64]u8 = @splat(0xFF);
+    try std.testing.expectEqual(types.PantoCTE.cte_base64, selectAuto(&dense_binary));
+
+    // encode(.cte_auto, ...) round-trips with decode(selectAuto(...), ...)
+    const samples = [_][]const u8{
+        "Plain 7bit\r\n",
+        "Mostly ASCII with caf\xc3\xa9 and unix\nnewline",
+        "\x00\x01\x02\xFE\xFFbinary",
+    };
+    for (samples) |sample| {
+        const chosen = selectAuto(sample);
+        var enc_sink = TestSink{};
+        var enc_w = try writer.Writer.init(enc_sink.pantoWriter());
+        try encode(.cte_auto, sample, &enc_w);
+
+        var dec_sink = TestSink{};
+        var dec_w = try writer.Writer.init(dec_sink.pantoWriter());
+        try decode(chosen, enc_sink.written(), &dec_w);
+        try std.testing.expectEqualSlices(u8, sample, dec_sink.written());
+    }
 }
