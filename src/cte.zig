@@ -24,6 +24,9 @@ pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
         .cte_base64 => {
             try encodeBase64(input, w);
         },
+        .cte_quoted_printable => {
+            try encodeQuotedPrintable(input, w);
+        },
         else => return Error.UnsupportedEncoding,
     }
 }
@@ -42,8 +45,160 @@ pub fn decode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
         .cte_base64 => {
             try decodeBase64(input, w);
         },
+        .cte_quoted_printable => {
+            try decodeQuotedPrintable(input, w);
+        },
         else => return Error.UnsupportedEncoding,
     }
+}
+
+fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
+    const hex = "0123456789ABCDEF";
+    const Buf = struct {
+        data: [4096]u8 = undefined,
+        len: usize = 0,
+        w: *writer.Writer,
+
+        fn append(self: *@This(), bytes: []const u8) Error!void {
+            if (self.len + bytes.len > self.data.len) {
+                try self.flush();
+            }
+            @memcpy(self.data[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+        }
+
+        fn flush(self: *@This()) Error!void {
+            if (self.len > 0) {
+                try self.w.writeAll(self.data[0..self.len]);
+                self.len = 0;
+            }
+        }
+    };
+
+    var out: Buf = .{ .w = w };
+    var line_len: usize = 0;
+    var i: usize = 0;
+
+    while (i < input.len) {
+        // hard CRLF line break passes through verbatim.
+        if (input[i] == '\r' and i + 1 < input.len and input[i + 1] == '\n') {
+            try out.append("\r\n");
+            line_len = 0;
+            i += 2;
+            continue;
+        }
+
+        const next = i + 1;
+        const is_eol = (next == input.len) or (input[next] == '\r' and next + 1 < input.len and input[next + 1] == '\n');
+        const max_col: usize = if (is_eol) 76 else 75;
+
+        const b = input[i];
+        const is_ws = (b == ' ' or b == '\t');
+        const is_literal = (b >= 33 and b <= 126 and b != '=') or (is_ws and !is_eol);
+
+        if (is_literal) {
+            if (line_len + 1 > max_col) {
+                try out.append("=\r\n");
+                line_len = 0;
+            }
+            try out.append(&.{b});
+            line_len += 1;
+        } else {
+            if (line_len + 3 > max_col) {
+                try out.append("=\r\n");
+                line_len = 0;
+            }
+            const esc = [3]u8{ '=', hex[b >> 4], hex[b & 0x0F] };
+            try out.append(&esc);
+            line_len += 3;
+        }
+
+        i += 1;
+    }
+
+    try out.flush();
+}
+
+fn decodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
+    var offset: usize = 0;
+    var start: usize = 0;
+
+    while (offset < input.len) {
+        // these are all valid characters we can emit as is, not decoding etc.
+        if (input[offset] != '=') {
+            // the only part we need to handle differently is trailing space before \r\n per RFC.
+            // It needs to be ignored.
+            if (input[offset] == '\r' or input[offset] == '\n') {
+                var trim = offset;
+                while (trim > start and (input[trim - 1] == ' ' or input[trim - 1] == '\t')) {
+                    trim -= 1;
+                }
+                if (trim < offset) {
+                    try w.writeAll(input[start..trim]);
+                    start = offset;
+                }
+            }
+            offset += 1;
+            continue;
+        }
+
+        if (input[offset] == '=') {
+            // soft line break: "=" *LWSP ("\r\n" / "\n") per RFC 2045 6.7 BNF
+            var ws = offset + 1;
+            while (ws < input.len and (input[ws] == ' ' or input[ws] == '\t')) {
+                ws += 1;
+            }
+            if (ws + 1 < input.len and input[ws] == '\r' and input[ws + 1] == '\n') {
+                try w.writeAll(input[start..offset]);
+                offset = ws + 2;
+                start = offset;
+                continue;
+            }
+            if (ws < input.len and input[ws] == '\n') {
+                try w.writeAll(input[start..offset]);
+                offset = ws + 1;
+                start = offset;
+                continue;
+            }
+
+            // =XX
+            if (offset + 2 < input.len) {
+                const hi = hexVal(input[offset + 1]) orelse return Error.InvalidSyntax;
+                const lo = hexVal(input[offset + 2]) orelse return Error.InvalidSyntax;
+                const c = hi << 4 | lo;
+
+                try w.writeAll(input[start..offset]);
+                try w.writeAll(&.{c});
+                offset = offset + 3;
+                start = offset;
+                continue;
+            }
+
+            return Error.InvalidSyntax;
+        }
+
+        return Error.InvalidSyntax;
+    }
+
+    // Flush the tail, stripping trailing transport-padding (SPACE/TAB) at EOF per RFC 2045 §6.7
+    var tail_end = offset;
+    while (tail_end > start and (input[tail_end - 1] == ' ' or input[tail_end - 1] == '\t')) {
+        tail_end -= 1;
+    }
+    try w.writeAll(input[start..tail_end]);
+}
+
+fn hexVal(b: u8) ?u8 {
+    if (b >= '0' and b <= '9') {
+        return b - '0';
+    }
+    if (b >= 'A' and b <= 'F') {
+        return b - 'A' + 10;
+    }
+    if (b >= 'a' and b <= 'f') {
+        return b - 'a' + 10;
+    }
+    return null;
 }
 
 fn encodeBase64(input: []const u8, w: *writer.Writer) Error!void {
@@ -354,4 +509,173 @@ test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and r
         var bad_w = try writer.Writer.init(bad_sink.pantoWriter());
         try std.testing.expectError(Error.InvalidSyntax, decode(.cte_base64, bad, &bad_w));
     }
+}
+
+test "cte quoted-printable decode handles hex, soft line breaks, trailing whitespace, and invalid syntax" {
+    const cases = .{
+        .{ "", "" },
+        .{ "hello world", "hello world" },
+        .{ "=3D", "=" },
+        .{ "caf=C3=A9 =3D ok", "caf\xc3\xa9 = ok" },
+        .{ "lower=c3=a9=00=ff", "lower\xc3\xa9\x00\xff" },
+        .{ "soft=\r\nbreak", "softbreak" },
+        .{ "unix=\nbreak", "unixbreak" },
+        .{ "strip trailing   \t \r\nnext", "strip trailing\r\nnext" },
+        .{ "strip lf \t\nnext", "strip lf\nnext" },
+        .{ "keep=20\r\n", "keep \r\n" },
+        .{ "\r\nleading newline\r\n", "\r\nleading newline\r\n" },
+    };
+
+    inline for (cases) |tc| {
+        var sink = TestSink{};
+        var w = try writer.Writer.init(sink.pantoWriter());
+        try decode(.cte_quoted_printable, tc[0], &w);
+        try std.testing.expectEqualSlices(u8, tc[1], sink.written());
+    }
+
+    const bad_inputs = [_][]const u8{
+        "=",
+        "=A",
+        "=ZZ",
+        "abc=1Gdef",
+        "abc=",
+    };
+    for (bad_inputs) |bad| {
+        var bad_sink = TestSink{};
+        var bad_w = try writer.Writer.init(bad_sink.pantoWriter());
+        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_quoted_printable, bad, &bad_w));
+    }
+}
+
+test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary binary" {
+    const cases = .{
+        .{ "", "" },
+        .{ "hello world", "hello world" },
+        .{ "a=b", "a=3Db" },
+        .{ "caf\xc3\xa9", "caf=C3=A9" },
+        .{ "trailing ", "trailing=20" },
+        .{ "trailing\t\r\nnext", "trailing=09\r\nnext" },
+        .{ "bare\nlf\rcr", "bare=0Alf=0Dcr" },
+        .{ "line1\r\nline2\r\n", "line1\r\nline2\r\n" },
+    };
+
+    inline for (cases) |tc| {
+        var sink = TestSink{};
+        var w = try writer.Writer.init(sink.pantoWriter());
+        try encode(.cte_quoted_printable, tc[0], &w);
+        try std.testing.expectEqualStrings(tc[1], sink.written());
+    }
+
+    // Exact 76-char line does not wrap
+    const exact76: [76]u8 = @splat('a');
+    var sink76 = TestSink{};
+    var w76 = try writer.Writer.init(sink76.pantoWriter());
+    try encode(.cte_quoted_printable, &exact76, &w76);
+    try std.testing.expectEqual(@as(usize, 76), sink76.len);
+    try std.testing.expect(std.mem.indexOf(u8, sink76.written(), "=\r\n") == null);
+
+    // 77-char line wraps at 75 chars + "=\r\n" + remaining 2 chars
+    const over76: [77]u8 = @splat('a');
+    var sink77 = TestSink{};
+    var w77 = try writer.Writer.init(sink77.pantoWriter());
+    try encode(.cte_quoted_printable, &over76, &w77);
+    try std.testing.expectEqual(@as(usize, 75 + 3 + 2), sink77.len);
+    try std.testing.expectEqualStrings("=\r\n", sink77.written()[75..78]);
+
+    // Never splits a =XX escape across a soft line break (74 'a's + '=' at col 75 -> wraps before =3D)
+    var split_in: [75]u8 = @splat('a');
+    split_in[74] = '=';
+    var split_sink = TestSink{};
+    var split_w = try writer.Writer.init(split_sink.pantoWriter());
+    try encode(.cte_quoted_printable, &split_in, &split_w);
+    try std.testing.expectEqualStrings("=\r\n=3D", split_sink.written()[74..]);
+
+    // Full 256-byte binary payload round-trips byte-for-byte with every line <= 76 chars
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*slot, idx| {
+        slot.* = @intCast(idx);
+    }
+
+    var enc_sink = TestSink{};
+    var enc_w = try writer.Writer.init(enc_sink.pantoWriter());
+    try encode(.cte_quoted_printable, &all_bytes, &enc_w);
+
+    var lines = std.mem.splitSequence(u8, enc_sink.written(), "\r\n");
+    while (lines.next()) |line| {
+        try std.testing.expect(line.len <= 76);
+    }
+
+    var dec_sink = TestSink{};
+    var dec_w = try writer.Writer.init(dec_sink.pantoWriter());
+    try decode(.cte_quoted_printable, enc_sink.written(), &dec_w);
+    try std.testing.expectEqualSlices(u8, &all_bytes, dec_sink.written());
+}
+
+test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
+    // Official RFC 2045 §6.7 soft line break example (lines 1134-1140),
+    // including space immediately before '=' and leading space on next line.
+    const rfc_encoded =
+        "Now's the time =\r\n" ++
+        "for all folk to come=\r\n" ++
+        " to the aid of their country.";
+    const rfc_expected = "Now's the time for all folk to come to the aid of their country.";
+
+    var rfc_sink = TestSink{};
+    var rfc_w = try writer.Writer.init(rfc_sink.pantoWriter());
+    try decode(.cte_quoted_printable, rfc_encoded, &rfc_w);
+    try std.testing.expectEqualStrings(rfc_expected, rfc_sink.written());
+
+    // RFC 2045 §6.7 Rule #1 (form feed =0C, equals =3D) & Rule #4 (=0D, =0A, =0A=0D, =0D=0A)
+    const rule_decode_cases = .{
+        .{ "=0C=3D", "\x0C=" },
+        .{ "=0D=0A=0A=0D", "\r\n\n\r" },
+        // BNF transport-padding after soft line break "=" *LWSP CRLF
+        .{ "hello=   \t\r\nworld", "helloworld" },
+        .{ "hello= \t \nworld", "helloworld" },
+        // BNF transport-padding at EOF (without CRLF)
+        .{ "hello   \t ", "hello" },
+        // Encoded trailing space preserved even with MTA transport-padding appended
+        .{ "keep=20   \t\r\nnext", "keep \r\nnext" },
+        .{ "keep=09  ", "keep\t" },
+    };
+    inline for (rule_decode_cases) |tc| {
+        var sink = TestSink{};
+        var w = try writer.Writer.init(sink.pantoWriter());
+        try decode(.cte_quoted_printable, tc[0], &w);
+        try std.testing.expectEqualSlices(u8, tc[1], sink.written());
+    }
+
+    // RFC 2045 §6.7 Rule #2 boundary octets: 32(' '), 33('!'), 60('<'), 61('='), 62('>'), 126('~'), 127(DEL)
+    var b_sink = TestSink{};
+    var b_w = try writer.Writer.init(b_sink.pantoWriter());
+    try encode(.cte_quoted_printable, "\x0C !<= >~\x7F", &b_w);
+    try std.testing.expectEqualStrings("=0C !<=3D >~=7F", b_sink.written());
+
+    // Large payload (>4096 encoded bytes) exercising encoder's 4 KiB stack buffer flush
+    var large_in: [3000]u8 = undefined;
+    for (&large_in, 0..) |*slot, idx| {
+        // Mix of printable ASCII, spaces, '=', CRLF, and non-ASCII bytes
+        slot.* = switch (idx % 10) {
+            0 => '=',
+            1 => 0xC3,
+            2 => ' ',
+            3 => '\t',
+            else => @intCast('a' + (idx % 26)),
+        };
+    }
+
+    var large_enc_sink = TestSink{};
+    var large_enc_w = try writer.Writer.init(large_enc_sink.pantoWriter());
+    try encode(.cte_quoted_printable, &large_in, &large_enc_w);
+    try std.testing.expect(large_enc_sink.len > 4096);
+
+    var enc_lines = std.mem.splitSequence(u8, large_enc_sink.written(), "\r\n");
+    while (enc_lines.next()) |line| {
+        try std.testing.expect(line.len <= 76);
+    }
+
+    var large_dec_sink = TestSink{};
+    var large_dec_w = try writer.Writer.init(large_dec_sink.pantoWriter());
+    try decode(.cte_quoted_printable, large_enc_sink.written(), &large_dec_w);
+    try std.testing.expectEqualSlices(u8, &large_in, large_dec_sink.written());
 }
