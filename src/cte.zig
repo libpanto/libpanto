@@ -5,6 +5,7 @@ const writer = @import("writer.zig");
 const Error = error{
     UnsupportedEncoding,
     EncodingViolation,
+    InvalidSyntax,
     WriteFailed,
 };
 
@@ -19,6 +20,9 @@ pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
             // when decoding the input my not be 100% RFC complient, that's we hy set lenine linefeed
             try validate_7bit_or_8bit_input(input, 0xff);
             try w.writeAll(input);
+        },
+        .cte_base64 => {
+            try encodeBase64(input, w);
         },
         else => return Error.UnsupportedEncoding,
     }
@@ -35,7 +39,81 @@ pub fn decode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
             // when decoding 8bit it's contents are passthrough even if they may not be RFC compliant.
             try w.writeAll(input);
         },
+        .cte_base64 => {
+            try decodeBase64(input, w);
+        },
         else => return Error.UnsupportedEncoding,
+    }
+}
+
+fn encodeBase64(input: []const u8, w: *writer.Writer) Error!void {
+    // base64 takes 3 bytes (24 bits) and splits them into 4 6-bit indices.
+    // We need to stay under <= 78 per line including \r\n per RFC.
+    // Thus, 57 bytes / 3 = 19 groups * 4 = 76. Which leaves 2 bytes for \r\n.
+    const chunk_len = 57;
+    var line_buf: [78]u8 = undefined;
+
+    var offset: usize = 0;
+    while (offset < input.len) {
+        const end = @min(offset + chunk_len, input.len);
+        const chunk = input[offset..end];
+        const encoded = std.base64.standard.Encoder.encode(&line_buf, chunk);
+
+        if (end < input.len) {
+            line_buf[encoded.len] = '\r';
+            line_buf[encoded.len + 1] = '\n';
+            try w.writeAll(line_buf[0 .. encoded.len + 2]);
+        } else {
+            try w.writeAll(encoded);
+        }
+
+        offset = end;
+    }
+}
+
+fn decodeCleanChunk(chunk: []const u8, w: *writer.Writer) Error!void {
+    // TODO 4906 here much match 4086 in decodeBase64.
+    var out: [4096 / 4 * 3]u8 = undefined;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(chunk) catch {
+        return Error.InvalidSyntax;
+    };
+
+    std.base64.standard.Decoder.decode(out[0..dec_len], chunk) catch {
+        return Error.InvalidSyntax;
+    };
+    try w.writeAll(out[0..dec_len]);
+}
+
+fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
+    // need to strip \r\n and \t.
+    // must be multiple of 4 so that decoded correctly decodes entire stream.
+    var clean: [4096]u8 = undefined;
+    var p: usize = 0;
+    var saw_padding = false;
+
+    for (input) |b| {
+        if (b == '\r' or b == '\n' or b == '\t' or b == ' ') {
+            continue;
+        }
+
+        if (saw_padding) {
+            return Error.InvalidSyntax;
+        }
+
+        clean[p] = b;
+        p = p + 1;
+
+        if (p == clean.len) {
+            if (clean[p - 1] == '=') {
+                saw_padding = true;
+            }
+            try decodeCleanChunk(clean[0..p], w);
+            p = 0;
+        }
+    }
+
+    if (p > 0) {
+        try decodeCleanChunk(clean[0..p], w);
     }
 }
 
@@ -75,7 +153,7 @@ fn validate_7bit_or_8bit_input(input: []const u8, max_byte: u8) Error!void {
 }
 
 const TestSink = struct {
-    buf: [2048]u8 = @splat(0),
+    buf: [8192]u8 = @splat(0),
     len: usize = 0,
     next_status: types.PantoStatus = .ok,
 
@@ -195,4 +273,85 @@ test "cte 7bit and 8bit decode pass through verbatim" {
     var w8 = try writer.Writer.init(sink8.pantoWriter());
     try decode(.cte_8bit, non_rfc, &w8);
     try std.testing.expectEqualSlices(u8, non_rfc, sink8.written());
+}
+
+test "cte base64 encode RFC vectors and 76-column CRLF wrapping" {
+    const cases = .{
+        .{ "", "" },
+        .{ "f", "Zg==" },
+        .{ "fo", "Zm8=" },
+        .{ "foo", "Zm9v" },
+        .{ "foob", "Zm9vYg==" },
+        .{ "fooba", "Zm9vYmE=" },
+        .{ "foobar", "Zm9vYmFy" },
+    };
+
+    inline for (cases) |tc| {
+        var sink = TestSink{};
+        var w = try writer.Writer.init(sink.pantoWriter());
+        try encode(.cte_base64, tc[0], &w);
+        try std.testing.expectEqualStrings(tc[1], sink.written());
+    }
+
+    // 57 raw bytes -> exact 76 base64 chars with no CRLF
+    const exact57: [57]u8 = @splat('A');
+    var sink57 = TestSink{};
+    var w57 = try writer.Writer.init(sink57.pantoWriter());
+    try encode(.cte_base64, &exact57, &w57);
+    try std.testing.expectEqual(@as(usize, 76), sink57.len);
+    try std.testing.expect(std.mem.indexOf(u8, sink57.written(), "\r\n") == null);
+
+    // 58 raw bytes -> 76 chars + "\r\n" + 4 chars ("QQ==")
+    const over57: [58]u8 = @splat('A');
+    var sink58 = TestSink{};
+    var w58 = try writer.Writer.init(sink58.pantoWriter());
+    try encode(.cte_base64, &over57, &w58);
+    try std.testing.expectEqual(@as(usize, 76 + 2 + 4), sink58.len);
+    try std.testing.expectEqualStrings("\r\n", sink58.written()[76..78]);
+    try std.testing.expectEqualStrings("QQ==", sink58.written()[78..82]);
+}
+
+test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and rejects invalid syntax" {
+    // Whitespace-laden MIME base64 decodes cleanly
+    var ws_sink = TestSink{};
+    var ws_w = try writer.Writer.init(ws_sink.pantoWriter());
+    try decode(.cte_base64, "  Zm9v\r\n\tYmFy \n", &ws_w);
+    try std.testing.expectEqualStrings("foobar", ws_sink.written());
+
+    // Whitespace-only input decodes to empty
+    var empty_sink = TestSink{};
+    var empty_w = try writer.Writer.init(empty_sink.pantoWriter());
+    try decode(.cte_base64, " \r\n\t ", &empty_w);
+    try std.testing.expectEqual(@as(usize, 0), empty_sink.len);
+
+    // Multi-chunk round-trip (>4096 base64 chars, covering all 256 byte values)
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*slot, i| {
+        slot.* = @intCast(i & 0xFF);
+    }
+
+    var enc_sink = TestSink{};
+    var enc_w = try writer.Writer.init(enc_sink.pantoWriter());
+    try encode(.cte_base64, &payload, &enc_w);
+    try std.testing.expect(enc_sink.len > 4096);
+
+    var dec_sink = TestSink{};
+    var dec_w = try writer.Writer.init(dec_sink.pantoWriter());
+    try decode(.cte_base64, enc_sink.written(), &dec_w);
+    try std.testing.expectEqualSlices(u8, &payload, dec_sink.written());
+
+    // Invalid base64 inputs -> Error.InvalidSyntax
+    const bad_inputs = [_][]const u8{
+        "!",
+        "Zg=", // bad length
+        "Z===", // too many '='
+        "Zm9v=YmFy", // '=' in middle
+        "Zg==Zm9v", // data after padding
+        "Zg==\r\nZm9v", // data on next line after padding
+    };
+    for (bad_inputs) |bad| {
+        var bad_sink = TestSink{};
+        var bad_w = try writer.Writer.init(bad_sink.pantoWriter());
+        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_base64, bad, &bad_w));
+    }
 }

@@ -99,6 +99,7 @@ export fn panto_cte_decode_to_writer(cte: PantoCTE, input: PantoSlice, writer: P
             error.UnsupportedEncoding => setError(err, PantoStatus.err_unsupported_encoding, "unsupported encoding"),
             error.EncodingViolation => setError(err, PantoStatus.err_encoding_violation, "encoding violation"),
             error.WriteFailed => setError(err, w.last_status, "write callback failed"),
+            error.InvalidSyntax => setError(err, PantoStatus.err_syntax, "invalid syntax"),
         };
     }
 }
@@ -127,6 +128,7 @@ export fn panto_cte_encode_to_writer(cte: PantoCTE, input: PantoSlice, writer: P
             error.UnsupportedEncoding => setError(err, PantoStatus.err_unsupported_encoding, "unsupported encoding"),
             error.EncodingViolation => setError(err, PantoStatus.err_encoding_violation, "encoding violation"),
             error.WriteFailed => setError(err, w.last_status, "write callback failed"),
+            error.InvalidSyntax => setError(err, PantoStatus.err_syntax, "invalid syntax"),
         };
     }
 }
