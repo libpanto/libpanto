@@ -442,6 +442,7 @@ test "panto_cte_encode_to_writer" {
 }
 
 test {
+    _ = @import("allocator.zig");
     _ = @import("writer.zig");
     _ = @import("cte.zig");
 }
