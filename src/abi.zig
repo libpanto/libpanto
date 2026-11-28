@@ -11,6 +11,7 @@ pub const PantoCTE = types.PantoCTE;
 pub const PantoPartKind = types.PantoPartKind;
 pub const PantoDoc = types.PantoDoc;
 pub const PantoPart = types.PantoPart;
+pub const PantoHeader = types.PantoHeader;
 pub const PantoSlice = types.PantoSlice;
 pub const PantoBytes = types.PantoBytes;
 pub const PantoSpan = types.PantoSpan;
@@ -401,6 +402,189 @@ export fn panto_part_move_child(
     return .ok;
 }
 
+// ========================================================================= //
+//  Headers (Lossless Order, Casing & Folding)                               //
+// ========================================================================= //
+
+export fn panto_part_header_count(part: ?*const PantoPart) usize {
+    const raw = part orelse return 0;
+    return doclib.Part.fromOpaqueConst(raw).headers.items.len;
+}
+
+export fn panto_part_header_at(part: ?*const PantoPart, idx: usize, out: ?*PantoHeader) PantoStatus {
+    const p_raw = part orelse return .err_invalid_arg;
+    const o = out orelse return .err_invalid_arg;
+    if (o.struct_size != @sizeOf(PantoHeader)) {
+        return .err_abi_mismatch;
+    }
+
+    const items = doclib.Part.fromOpaqueConst(p_raw).headers.items;
+    if (idx >= items.len) {
+        return .err_out_of_range;
+    }
+
+    const h = items[idx];
+    o.* = .{
+        .struct_size = @sizeOf(PantoHeader),
+        .name = PantoSlice.fromSlice(h.name),
+        .raw_value = PantoSlice.fromSlice(h.raw_value),
+        .value = PantoSlice.fromSlice(h.value),
+        .span = h.span,
+        .is_dirty = h.is_dirty,
+    };
+    return .ok;
+}
+
+export fn panto_part_header_find(
+    part: ?*const PantoPart,
+    name_ci: PantoSlice,
+    start_idx: usize,
+    out_idx: ?*usize,
+) PantoStatus {
+    const p_raw = part orelse return .err_invalid_arg;
+    const out = out_idx orelse return .err_invalid_arg;
+    const name = name_ci.toSlice() orelse return .err_invalid_arg;
+
+    const found = doclib.Part.fromOpaqueConst(p_raw).findHeader(name, start_idx) orelse {
+        return .err_not_found;
+    };
+    out.* = found;
+    return .ok;
+}
+
+export fn panto_part_header_add(
+    part: ?*PantoPart,
+    name: PantoSlice,
+    value: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const name_s = name.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header name ptr is null with non-zero len");
+    };
+    const val_s = value.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).addHeader(name_s, val_s) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_header_insert(
+    part: ?*PantoPart,
+    idx: usize,
+    name: PantoSlice,
+    value: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const name_s = name.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header name ptr is null with non-zero len");
+    };
+    const val_s = value.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).insertHeader(idx, name_s, val_s) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_header_set(
+    part: ?*PantoPart,
+    name: PantoSlice,
+    value: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const name_s = name.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header name ptr is null with non-zero len");
+    };
+    const val_s = value.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setHeader(name_s, val_s) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_header_set_at(
+    part: ?*PantoPart,
+    idx: usize,
+    value: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const val_s = value.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setHeaderAt(idx, val_s) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_header_remove_at(part: ?*PantoPart, idx: usize, err: ?*PantoError) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+
+    doclib.Part.fromOpaque(p_raw).removeHeaderAt(idx) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_header_remove_all(
+    part: ?*PantoPart,
+    name_ci: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const name_s = name_ci.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "header name ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).removeAllHeaders(name_s) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
 fn prepareError(err: ?*PantoError) bool {
     if (err) |e| {
         if (e.struct_size != @sizeOf(PantoError)) {
@@ -415,7 +599,9 @@ fn mapDocError(err: ?*PantoError, e: doclib.Error) PantoStatus {
     return switch (e) {
         error.AbiMismatch => setError(err, .err_abi_mismatch, "ABI mismatch"),
         error.InvalidArgument => setError(err, .err_invalid_arg, "invalid argument"),
+        error.InvalidHeader => setError(err, .err_invalid_header, "invalid header name or value"),
         error.InvalidState => setError(err, .err_invalid_state, "invalid entity or tree state"),
+        error.NotFound => setError(err, .err_not_found, "not found"),
         error.OutOfRange => setError(err, .err_out_of_range, "index out of range"),
         error.OutOfMemory => setError(err, .err_oom, "out of memory"),
     };
@@ -813,9 +999,61 @@ test "panto_doc and panto_part C ABI lifecycle and tree operations" {
     try std.testing.expectEqual(final_root.?, panto_doc_root(doc).?);
 }
 
+test "panto_part_header C ABI operations" {
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_new(null, .leaf, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const root = panto_doc_root(doc).?;
+    try std.testing.expectEqual(@as(usize, 0), panto_part_header_count(root));
+    try std.testing.expectEqual(@as(usize, 0), panto_part_header_count(null));
+
+    // Add & insert headers
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_add(root, PantoSlice.fromSlice("Content-Type"), PantoSlice.fromSlice("text/plain;\r\n charset=utf-8"), &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_insert(root, 0, PantoSlice.fromSlice("MIME-Version"), PantoSlice.fromSlice("1.0"), &err));
+    try std.testing.expectEqual(@as(usize, 2), panto_part_header_count(root));
+
+    // Read via panto_part_header_at (valid + bad struct_size + out of range)
+    var hdr: PantoHeader = undefined;
+    hdr.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_part_header_at(root, 1, &hdr));
+
+    hdr.struct_size = @sizeOf(PantoHeader);
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_at(root, 1, &hdr));
+    try std.testing.expectEqualStrings("Content-Type", hdr.name.toSlice().?);
+    try std.testing.expectEqualStrings("text/plain;\r\n charset=utf-8", hdr.raw_value.toSlice().?);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", hdr.value.toSlice().?);
+    try std.testing.expect(hdr.is_dirty);
+    try std.testing.expectEqual(PantoStatus.err_out_of_range, panto_part_header_at(root, 5, &hdr));
+
+    // Find (case-insensitive) + NotFound
+    var found_idx: usize = 99;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_find(root, PantoSlice.fromSlice("content-type"), 0, &found_idx));
+    try std.testing.expectEqual(@as(usize, 1), found_idx);
+    try std.testing.expectEqual(PantoStatus.err_not_found, panto_part_header_find(root, PantoSlice.fromSlice("X-Missing"), 0, &found_idx));
+
+    // Set, set_at, remove_at, remove_all, and invalid header rejection
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_set(root, PantoSlice.fromSlice("content-type"), PantoSlice.fromSlice("text/html"), &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_at(root, 1, &hdr));
+    try std.testing.expectEqualStrings("Content-Type", hdr.name.toSlice().?);
+    try std.testing.expectEqualStrings("text/html", hdr.value.toSlice().?);
+
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_set_at(root, 0, PantoSlice.fromSlice("1.0 (test)"), &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_header, panto_part_header_add(root, PantoSlice.fromSlice("Bad:Name"), PantoSlice.fromSlice("x"), &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_header, err.code);
+
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_remove_at(root, 0, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_remove_all(root, PantoSlice.fromSlice("CONTENT-TYPE"), &err));
+    try std.testing.expectEqual(@as(usize, 0), panto_part_header_count(root));
+}
+
 test {
     _ = @import("allocator.zig");
     _ = @import("doc.zig");
+    _ = @import("headers.zig");
     _ = @import("writer.zig");
     _ = @import("cte.zig");
 }

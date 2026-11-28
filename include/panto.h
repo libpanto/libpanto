@@ -103,6 +103,7 @@ enum {
  *  Fundamental Value Types                                                  *
  * ========================================================================= */
 
+
 /**
  * Borrowed, non-owning byte slice. Not guaranteed to be NUL-terminated.
  * Safe for arbitrary binary payloads and embedded NUL bytes.
@@ -173,6 +174,18 @@ typedef struct {
     void    *ctx;
     panto_status_t (*write)(void *ctx, const uint8_t *data, size_t len);
 } panto_writer_t;
+
+/**
+ * View of a single MIME header field (preserves original order, casing, and folding).
+ */
+typedef struct {
+    uint32_t      struct_size; /* must be sizeof(panto_header_t) */
+    panto_slice_t name;        /* original field-name casing (e.g. "Content-Type") */
+    panto_slice_t raw_value;   /* original field-body bytes, including folding CRLF+WSP */
+    panto_slice_t value;       /* unfolded field-body (RFC 5322 unfolding applied) */
+    panto_span_t  span;        /* source byte span of entire header line(s), if clean */
+    bool          is_dirty;    /* true if added or modified since parse */
+} panto_header_t;
 
 /* ========================================================================= *
  *  Initialization & Utility Helpers                                         *
@@ -247,7 +260,7 @@ PANTO_API bool panto_part_is_dirty(const panto_part_t *part);
 
 /** Source byte spans into the original source buffer when valid == true. */
 PANTO_API panto_span_t panto_part_raw_span(const panto_part_t *part);
-PANTO_API panto_span_t panto_part_header_span(const panto_part_t *part);
+PANTO_API panto_span_t panto_part_header_nspan(const panto_part_t *part);
 PANTO_API panto_span_t panto_part_body_span(const panto_part_t *part);
 
 /**
@@ -313,6 +326,74 @@ PANTO_API panto_status_t panto_part_move_child(panto_part_t *parent,
                                                size_t from_idx,
                                                size_t to_idx,
                                                panto_error_t *err);
+
+/* ========================================================================= *
+ *  Headers (Lossless Order, Casing & Folding)                               *
+ * ========================================================================= */
+
+/** Return the number of header fields on `part`. */
+PANTO_API size_t panto_part_header_count(const panto_part_t *part);
+
+/**
+ * Read the header at index `idx`.
+ * Caller must set `out->struct_size = sizeof(panto_header_t)`.
+ */
+PANTO_API panto_status_t panto_part_header_at(const panto_part_t *part,
+                                              size_t idx,
+                                              panto_header_t *out);
+
+/**
+ * Find the first header at index >= `start_idx` whose name matches `name_ci`
+ * using ASCII case-insensitive comparison.
+ * Returns PANTO_OK and writes `*out_idx`, or PANTO_ERR_NOT_FOUND.
+ * To iterate repeatable headers (e.g. "Received"), call again with found_idx + 1.
+ */
+PANTO_API panto_status_t panto_part_header_find(const panto_part_t *part,
+                                                panto_slice_t name_ci,
+                                                size_t start_idx,
+                                                size_t *out_idx);
+
+/**
+ * Append a new header field. Validates RFC 5322 field-name (ftext) and rejects
+ * NUL or bare CR/LF header injection in `value`.
+ */
+PANTO_API panto_status_t panto_part_header_add(panto_part_t *part,
+                                               panto_slice_t name,
+                                               panto_slice_t value,
+                                               panto_error_t *err);
+
+/** Insert a header field at exact position `idx` (0..header_count). */
+PANTO_API panto_status_t panto_part_header_insert(panto_part_t *part,
+                                                  size_t idx,
+                                                  panto_slice_t name,
+                                                  panto_slice_t value,
+                                                  panto_error_t *err);
+
+/**
+ * Set a single-valued header: replaces the first ASCII case-insensitive match
+ * in place (preserving its position and updating its value) and removes any
+ * subsequent duplicate occurrences. Appends if no match exists.
+ */
+PANTO_API panto_status_t panto_part_header_set(panto_part_t *part,
+                                               panto_slice_t name,
+                                               panto_slice_t value,
+                                               panto_error_t *err);
+
+/** Replace the value of the specific header at `idx`, preserving name & position. */
+PANTO_API panto_status_t panto_part_header_set_at(panto_part_t *part,
+                                                  size_t idx,
+                                                  panto_slice_t value,
+                                                  panto_error_t *err);
+
+/** Remove the header at exact index `idx`. */
+PANTO_API panto_status_t panto_part_header_remove_at(panto_part_t *part,
+                                                     size_t idx,
+                                                     panto_error_t *err);
+
+/** Remove all headers matching `name_ci` (ASCII case-insensitive). */
+PANTO_API panto_status_t panto_part_header_remove_all(panto_part_t *part,
+                                                      panto_slice_t name_ci,
+                                                      panto_error_t *err);
 
 /* ========================================================================= *
  *  Stateless Content-Transfer-Encoding Codecs                               *

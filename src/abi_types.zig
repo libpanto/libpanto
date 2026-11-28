@@ -40,9 +40,27 @@ pub const PantoDoc = opaque {};
 
 pub const PantoPart = opaque {};
 
+pub const PantoHeader = extern struct {
+    struct_size: u32,
+    name: PantoSlice,
+    raw_value: PantoSlice,
+    value: PantoSlice,
+    span: PantoSpan,
+    is_dirty: bool,
+};
+
 pub const PantoSlice = extern struct {
     ptr: ?[*]const u8,
     len: usize,
+
+    pub const empty: PantoSlice = .{ .ptr = null, .len = 0 };
+
+    pub fn fromSlice(s: []const u8) PantoSlice {
+        return .{
+            .ptr = if (s.len == 0) null else s.ptr,
+            .len = s.len,
+        };
+    }
 
     pub fn toSlice(self: PantoSlice) ?[]const u8 {
         if (self.len == 0) {

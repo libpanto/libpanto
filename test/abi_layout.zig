@@ -115,3 +115,20 @@ test "C ABI: panto_part_kind_t matches PantoPartKind" {
     try std.testing.expectEqual(@as(u32, c.PANTO_PART_MULTIPART), @backingInt(abi.PantoPartKind.multipart));
     try std.testing.expectEqual(@as(u32, c.PANTO_PART_MESSAGE), @backingInt(abi.PantoPartKind.message));
 }
+
+test "C ABI: panto_header_t matches PantoHeader" {
+    try std.testing.expectEqual(@sizeOf(c.panto_header_t), @sizeOf(abi.PantoHeader));
+    try std.testing.expectEqual(@alignOf(c.panto_header_t), @alignOf(abi.PantoHeader));
+    try std.testing.expectEqual(@offsetOf(c.panto_header_t, "struct_size"), @offsetOf(abi.PantoHeader, "struct_size"));
+    try std.testing.expectEqual(@offsetOf(c.panto_header_t, "name"), @offsetOf(abi.PantoHeader, "name"));
+    try std.testing.expectEqual(@offsetOf(c.panto_header_t, "raw_value"), @offsetOf(abi.PantoHeader, "raw_value"));
+    try std.testing.expectEqual(@offsetOf(c.panto_header_t, "value"), @offsetOf(abi.PantoHeader, "value"));
+    try std.testing.expectEqual(@offsetOf(c.panto_header_t, "span"), @offsetOf(abi.PantoHeader, "span"));
+    try std.testing.expectEqual(@offsetOf(c.panto_header_t, "is_dirty"), @offsetOf(abi.PantoHeader, "is_dirty"));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "struct_size")), @sizeOf(@FieldType(abi.PantoHeader, "struct_size")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "name")), @sizeOf(@FieldType(abi.PantoHeader, "name")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "raw_value")), @sizeOf(@FieldType(abi.PantoHeader, "raw_value")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "value")), @sizeOf(@FieldType(abi.PantoHeader, "value")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "span")), @sizeOf(@FieldType(abi.PantoHeader, "span")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "is_dirty")), @sizeOf(@FieldType(abi.PantoHeader, "is_dirty")));
+}
