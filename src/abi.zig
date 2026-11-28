@@ -3,10 +3,14 @@ const std = @import("std");
 const build_options = @import("build_options");
 const types = @import("abi_types.zig");
 const ctelib = @import("cte.zig");
+const doclib = @import("doc.zig");
 const writerlib = @import("writer.zig");
 
 pub const PantoStatus = types.PantoStatus;
 pub const PantoCTE = types.PantoCTE;
+pub const PantoPartKind = types.PantoPartKind;
+pub const PantoDoc = types.PantoDoc;
+pub const PantoPart = types.PantoPart;
 pub const PantoSlice = types.PantoSlice;
 pub const PantoBytes = types.PantoBytes;
 pub const PantoSpan = types.PantoSpan;
@@ -131,6 +135,290 @@ export fn panto_cte_encode_to_writer(cte: PantoCTE, input: PantoSlice, writer: P
             error.InvalidSyntax => setError(err, PantoStatus.err_syntax, "invalid syntax"),
         };
     }
+}
+
+// ========================================================================= //
+//  Document Lifecycle                                                       //
+// ========================================================================= //
+
+export fn panto_doc_new(
+    allocator: ?*const PantoAllocator,
+    root_kind: PantoPartKind,
+    out_doc: ?*?*PantoDoc,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_doc orelse {
+        return setError(err, .err_invalid_arg, "out_doc is null");
+    };
+    out.* = null;
+
+    const doc = doclib.Document.create(allocator, root_kind) catch |e| {
+        return mapDocError(err, e);
+    };
+    out.* = doc.toOpaque();
+    return .ok;
+}
+
+export fn panto_doc_destroy(doc: ?*PantoDoc) void {
+    const raw = doc orelse return;
+    doclib.Document.fromOpaque(raw).destroy();
+}
+
+export fn panto_doc_root(doc: ?*PantoDoc) ?*PantoPart {
+    const raw = doc orelse return null;
+    return doclib.Document.fromOpaque(raw).root.toOpaque();
+}
+
+export fn panto_doc_root_const(doc: ?*const PantoDoc) ?*const PantoPart {
+    const raw = doc orelse return null;
+    return doclib.Document.fromOpaqueConst(raw).root.toOpaqueConst();
+}
+
+export fn panto_doc_set_root(
+    doc: ?*PantoDoc,
+    new_root: ?*PantoPart,
+    out_old_root: ?*?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    if (out_old_root) |out| {
+        out.* = null;
+    }
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+    const r_raw = new_root orelse {
+        return setError(err, .err_invalid_arg, "new_root is null");
+    };
+
+    const d = doclib.Document.fromOpaque(d_raw);
+    const r = doclib.Part.fromOpaque(r_raw);
+    const old_root = d.setRoot(r) catch |e| {
+        return mapDocError(err, e);
+    };
+
+    if (out_old_root) |out| {
+        out.* = old_root.toOpaque();
+    } else {
+        old_root.markDestroyedSubtree();
+    }
+    return .ok;
+}
+
+// ========================================================================= //
+//  Entity Tree Inspection & Mutation                                        //
+// ========================================================================= //
+
+export fn panto_part_kind(part: ?*const PantoPart) PantoPartKind {
+    const raw = part orelse return .leaf;
+    return doclib.Part.fromOpaqueConst(raw).kind;
+}
+
+export fn panto_part_doc(part: ?*PantoPart) ?*PantoDoc {
+    const raw = part orelse return null;
+    return doclib.Part.fromOpaque(raw).doc.toOpaque();
+}
+
+export fn panto_part_doc_const(part: ?*const PantoPart) ?*const PantoDoc {
+    const raw = part orelse return null;
+    return doclib.Part.fromOpaqueConst(raw).doc.toOpaqueConst();
+}
+
+export fn panto_part_parent(part: ?*PantoPart) ?*PantoPart {
+    const raw = part orelse return null;
+    const p = doclib.Part.fromOpaque(raw).parent orelse return null;
+    return p.toOpaque();
+}
+
+export fn panto_part_parent_const(part: ?*const PantoPart) ?*const PantoPart {
+    const raw = part orelse return null;
+    const p = doclib.Part.fromOpaqueConst(raw).parent orelse return null;
+    return p.toOpaqueConst();
+}
+
+export fn panto_part_is_detached(part: ?*const PantoPart) bool {
+    const raw = part orelse return false;
+    return doclib.Part.fromOpaqueConst(raw).isDetached();
+}
+
+export fn panto_part_is_dirty(part: ?*const PantoPart) bool {
+    const raw = part orelse return false;
+    return doclib.Part.fromOpaqueConst(raw).dirty;
+}
+
+export fn panto_part_raw_span(part: ?*const PantoPart) PantoSpan {
+    const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
+    return doclib.Part.fromOpaqueConst(raw).raw_span;
+}
+
+export fn panto_part_header_span(part: ?*const PantoPart) PantoSpan {
+    const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
+    return doclib.Part.fromOpaqueConst(raw).header_span;
+}
+
+export fn panto_part_body_span(part: ?*const PantoPart) PantoSpan {
+    const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
+    return doclib.Part.fromOpaqueConst(raw).body_span;
+}
+
+export fn panto_part_child_count(part: ?*const PantoPart) usize {
+    const raw = part orelse return 0;
+    return doclib.Part.fromOpaqueConst(raw).children.items.len;
+}
+
+export fn panto_part_child_at(part: ?*PantoPart, idx: usize) ?*PantoPart {
+    const raw = part orelse return null;
+    const items = doclib.Part.fromOpaque(raw).children.items;
+    if (idx >= items.len) {
+        return null;
+    }
+    return items[idx].toOpaque();
+}
+
+export fn panto_part_child_at_const(part: ?*const PantoPart, idx: usize) ?*const PantoPart {
+    return panto_part_child_at(@constCast(part), idx);
+}
+
+export fn panto_part_new(
+    doc: ?*PantoDoc,
+    kind: PantoPartKind,
+    out_part: ?*?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_part orelse {
+        return setError(err, .err_invalid_arg, "out_part is null");
+    };
+    out.* = null;
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+
+    const part = doclib.Document.fromOpaque(d_raw).createPart(kind) catch |e| {
+        return mapDocError(err, e);
+    };
+    out.* = part.toOpaque();
+    return .ok;
+}
+
+export fn panto_part_destroy(detached_part: ?*PantoPart, err: ?*PantoError) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const raw = detached_part orelse {
+        return setError(err, .err_invalid_arg, "detached_part is null");
+    };
+
+    doclib.Part.fromOpaque(raw).destroyDetached() catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_insert_child(
+    parent: ?*PantoPart,
+    idx: usize,
+    detached_child: ?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = parent orelse {
+        return setError(err, .err_invalid_arg, "parent is null");
+    };
+    const c_raw = detached_child orelse {
+        return setError(err, .err_invalid_arg, "detached_child is null");
+    };
+
+    doclib.Part.fromOpaque(p_raw).insertChild(idx, doclib.Part.fromOpaque(c_raw)) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_remove_child(parent: ?*PantoPart, idx: usize, err: ?*PantoError) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = parent orelse {
+        return setError(err, .err_invalid_arg, "parent is null");
+    };
+
+    doclib.Part.fromOpaque(p_raw).removeChild(idx) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_detach_child(
+    parent: ?*PantoPart,
+    idx: usize,
+    out_detached: ?*?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_detached orelse {
+        return setError(err, .err_invalid_arg, "out_detached is null");
+    };
+    out.* = null;
+    const p_raw = parent orelse {
+        return setError(err, .err_invalid_arg, "parent is null");
+    };
+
+    const child = doclib.Part.fromOpaque(p_raw).detachChild(idx) catch |e| {
+        return mapDocError(err, e);
+    };
+    out.* = child.toOpaque();
+    return .ok;
+}
+
+export fn panto_part_move_child(
+    parent: ?*PantoPart,
+    from_idx: usize,
+    to_idx: usize,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = parent orelse {
+        return setError(err, .err_invalid_arg, "parent is null");
+    };
+
+    doclib.Part.fromOpaque(p_raw).moveChild(from_idx, to_idx) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+fn prepareError(err: ?*PantoError) bool {
+    if (err) |e| {
+        if (e.struct_size != @sizeOf(PantoError)) {
+            return false;
+        }
+        panto_error_init(e);
+    }
+    return true;
+}
+
+fn mapDocError(err: ?*PantoError, e: doclib.Error) PantoStatus {
+    return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "ABI mismatch"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid argument"),
+        error.InvalidState => setError(err, .err_invalid_state, "invalid entity or tree state"),
+        error.OutOfRange => setError(err, .err_out_of_range, "index out of range"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+    };
 }
 
 fn setError(err: ?*PantoError, code: PantoStatus, msg: []const u8) PantoStatus {
@@ -441,8 +729,93 @@ test "panto_cte_encode_to_writer" {
     try std.testing.expectEqual(PantoStatus.err_io, err.code);
 }
 
+test "panto_doc and panto_part C ABI lifecycle and tree operations" {
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    // Null doc destroy is a safe no-op
+    panto_doc_destroy(null);
+    try std.testing.expect(panto_doc_root(null) == null);
+    try std.testing.expect(panto_doc_root_const(null) == null);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_child_count(null));
+    try std.testing.expect(panto_part_child_at(null, 0) == null);
+    try std.testing.expect(!panto_part_is_detached(null));
+    try std.testing.expect(!panto_part_is_dirty(null));
+    try std.testing.expect(!panto_part_raw_span(null).valid);
+
+    // Bad err.struct_size -> err_abi_mismatch
+    var bad_err: PantoError = undefined;
+    bad_err.struct_size = 0;
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_doc_new(null, .leaf, &doc, &bad_err));
+
+    // Create a leaf document
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_new(null, .leaf, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const orig_root = panto_doc_root(doc).?;
+    try std.testing.expectEqual(orig_root, @constCast(panto_doc_root_const(doc).?));
+    try std.testing.expectEqual(PantoPartKind.leaf, panto_part_kind(orig_root));
+    try std.testing.expectEqual(doc, panto_part_doc(orig_root));
+    try std.testing.expectEqual(@as(?*const PantoDoc, doc), panto_part_doc_const(orig_root));
+    try std.testing.expect(panto_part_parent(orig_root) == null);
+    try std.testing.expect(panto_part_parent_const(orig_root) == null);
+    try std.testing.expect(!panto_part_is_detached(orig_root));
+    try std.testing.expect(panto_part_is_dirty(orig_root));
+    try std.testing.expect(!panto_part_raw_span(orig_root).valid);
+    try std.testing.expect(!panto_part_header_span(orig_root).valid);
+    try std.testing.expect(!panto_part_body_span(orig_root).valid);
+
+    // Wrap the leaf root inside a new multipart root using panto_doc_set_root
+    var mp_root: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .multipart, &mp_root, &err));
+    try std.testing.expect(panto_part_is_detached(mp_root));
+
+    var old_root: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_set_root(doc, mp_root, &old_root, &err));
+    try std.testing.expectEqual(orig_root, old_root.?);
+    try std.testing.expectEqual(mp_root.?, panto_doc_root(doc).?);
+    try std.testing.expect(panto_part_is_detached(old_root));
+
+    // Insert old_root and a second leaf child
+    var second: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &second, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_insert_child(mp_root, 0, old_root, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_insert_child(mp_root, 1, second, &err));
+    try std.testing.expectEqual(@as(usize, 2), panto_part_child_count(mp_root));
+    try std.testing.expectEqual(old_root, panto_part_child_at(mp_root, 0));
+    try std.testing.expectEqual(@as(?*const PantoPart, second), panto_part_child_at_const(mp_root, 1));
+    try std.testing.expect(panto_part_child_at(mp_root, 2) == null);
+    try std.testing.expectEqual(mp_root, panto_part_parent(old_root));
+
+    // Move child 1 -> 0
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_move_child(mp_root, 1, 0, &err));
+    try std.testing.expectEqual(second, panto_part_child_at(mp_root, 0));
+    try std.testing.expectEqual(old_root, panto_part_child_at(mp_root, 1));
+
+    // Detach child 0 and explicitly destroy it
+    var detached: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_detach_child(mp_root, 0, &detached, &err));
+    try std.testing.expectEqual(second, detached);
+    try std.testing.expect(panto_part_is_detached(detached));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_destroy(detached, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_part_destroy(detached, &err));
+
+    // Remove remaining child
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_remove_child(mp_root, 0, &err));
+    try std.testing.expectEqual(@as(usize, 0), panto_part_child_count(mp_root));
+    try std.testing.expectEqual(PantoStatus.err_out_of_range, panto_part_remove_child(mp_root, 0, &err));
+
+    // set_root with out_old_root == null destroys previous root
+    var final_root: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .message, &final_root, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_set_root(doc, final_root, null, &err));
+    try std.testing.expectEqual(final_root.?, panto_doc_root(doc).?);
+}
+
 test {
     _ = @import("allocator.zig");
+    _ = @import("doc.zig");
     _ = @import("writer.zig");
     _ = @import("cte.zig");
 }

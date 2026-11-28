@@ -106,3 +106,12 @@ test "C ABI: panto_cte_t matches PantoCTE" {
     try std.testing.expectEqual(@as(u32, c.PANTO_CTE_BASE64), @backingInt(abi.PantoCTE.cte_base64));
     try std.testing.expectEqual(@as(u32, c.PANTO_CTE_UNKNOWN), @backingInt(abi.PantoCTE.cte_unknown));
 }
+
+test "C ABI: panto_part_kind_t matches PantoPartKind" {
+    try std.testing.expectEqual(@sizeOf(c.panto_part_kind_t), @sizeOf(abi.PantoPartKind));
+    try std.testing.expectEqual(@alignOf(c.panto_part_kind_t), @alignOf(abi.PantoPartKind));
+
+    try std.testing.expectEqual(@as(u32, c.PANTO_PART_LEAF), @backingInt(abi.PantoPartKind.leaf));
+    try std.testing.expectEqual(@as(u32, c.PANTO_PART_MULTIPART), @backingInt(abi.PantoPartKind.multipart));
+    try std.testing.expectEqual(@as(u32, c.PANTO_PART_MESSAGE), @backingInt(abi.PantoPartKind.message));
+}

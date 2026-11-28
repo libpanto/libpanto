@@ -47,8 +47,11 @@ PANTO_API const char *panto_version(void);
 PANTO_API void panto_version_numbers(uint32_t *major, uint32_t *minor, uint32_t *patch);
 
 /* ========================================================================= *
- *  Status Codes                                                             *
+ *  Opaque Handles & Fixed-Width Enums                                       *
  * ========================================================================= */
+
+typedef struct panto_doc  panto_doc_t;
+typedef struct panto_part panto_part_t;
 
 /**
  * Status codes returned by all fallible API calls.
@@ -70,6 +73,16 @@ enum {
     PANTO_ERR_BOUNDARY_COLLISION   = 11u, /* boundary occurs in body and auto-regen disabled/failed */
     PANTO_ERR_ENCODING_VIOLATION   = 12u, /* e.g., 7bit >0x7F/NUL/>998 line, or base64 on multipart */
     PANTO_ERR_IO                   = 13u  /* reader/writer callback returned an error */
+};
+
+/**
+ * Structural kind of a MIME entity node.
+ */
+typedef uint32_t panto_part_kind_t;
+enum {
+    PANTO_PART_LEAF      = 0u, /* single body with Content-Transfer-Encoding */
+    PANTO_PART_MULTIPART = 1u, /* multipart container with 0..N ordered children */
+    PANTO_PART_MESSAGE   = 2u  /* message/rfc822 or message/global with 0..1 child entity */
 };
 
 /**
@@ -177,6 +190,129 @@ PANTO_API const char *panto_status_string(panto_status_t code);
  * Safe to call with bytes.ptr == NULL.
  */
 PANTO_API void panto_bytes_free(const panto_allocator_t *allocator, panto_bytes_t bytes);
+
+/* ========================================================================= *
+ *  Document Lifecycle                                                       *
+ * ========================================================================= */
+
+/**
+ * Create a new empty MIME document whose root entity has the requested kind.
+ * `allocator` may be NULL to use the default allocator.
+ */
+PANTO_API panto_status_t panto_doc_new(const panto_allocator_t *allocator,
+                                       panto_part_kind_t root_kind,
+                                       panto_doc_t **out_doc,
+                                       panto_error_t *err);
+
+/**
+ * Destroy a document and free all resources owned by it, including all
+ * attached and detached panto_part_t handles. Safe to call with doc == NULL.
+ */
+PANTO_API void panto_doc_destroy(panto_doc_t *doc);
+
+/** Return the mutable root entity of `doc`. Never NULL for a valid doc. */
+PANTO_API panto_part_t *panto_doc_root(panto_doc_t *doc);
+
+/** Return the read-only root entity of `doc`. Never NULL for a valid doc. */
+PANTO_API const panto_part_t *panto_doc_root_const(const panto_doc_t *doc);
+
+/**
+ * Replace the root entity of `doc` with `new_root` (which must be a detached
+ * part belonging to `doc`).
+ *  - If `out_old_root` is non-NULL, the previous root is detached and returned
+ *    via `*out_old_root` (useful for wrapping a leaf message into a multipart).
+ *  - If `out_old_root` is NULL, the previous root (and its subtree) is
+ *    immediately destroyed and invalidated.
+ */
+PANTO_API panto_status_t panto_doc_set_root(panto_doc_t *doc,
+                                            panto_part_t *new_root,
+                                            panto_part_t **out_old_root,
+                                            panto_error_t *err);
+
+/* ========================================================================= *
+ *  Entity Tree Inspection & Mutation                                        *
+ * ========================================================================= */
+
+PANTO_API panto_part_kind_t   panto_part_kind(const panto_part_t *part);
+PANTO_API panto_doc_t        *panto_part_doc(panto_part_t *part);
+PANTO_API const panto_doc_t  *panto_part_doc_const(const panto_part_t *part);
+PANTO_API panto_part_t       *panto_part_parent(panto_part_t *part);
+PANTO_API const panto_part_t *panto_part_parent_const(const panto_part_t *part);
+
+/** True if `part` is neither the document root nor attached to any parent. */
+PANTO_API bool panto_part_is_detached(const panto_part_t *part);
+
+/** True if this part (or any descendant) has been modified since parse. */
+PANTO_API bool panto_part_is_dirty(const panto_part_t *part);
+
+/** Source byte spans into the original source buffer when valid == true. */
+PANTO_API panto_span_t panto_part_raw_span(const panto_part_t *part);
+PANTO_API panto_span_t panto_part_header_span(const panto_part_t *part);
+PANTO_API panto_span_t panto_part_body_span(const panto_part_t *part);
+
+/**
+ * Child access (uniform across entity kinds):
+ *  - PANTO_PART_LEAF:      always 0 children.
+ *  - PANTO_PART_MULTIPART: 0..N ordered child parts.
+ *  - PANTO_PART_MESSAGE:   0..1 child representing the encapsulated inner message.
+ */
+PANTO_API size_t              panto_part_child_count(const panto_part_t *part);
+PANTO_API panto_part_t       *panto_part_child_at(panto_part_t *part, size_t idx);
+PANTO_API const panto_part_t *panto_part_child_at_const(const panto_part_t *part, size_t idx);
+
+/**
+ * Allocate a new detached entity owned by `doc`.
+ * Insert it via panto_part_insert_child() or panto_doc_set_root(), or free it
+ * early with panto_part_destroy().
+ */
+PANTO_API panto_status_t panto_part_new(panto_doc_t *doc,
+                                        panto_part_kind_t kind,
+                                        panto_part_t **out_part,
+                                        panto_error_t *err);
+
+/**
+ * Explicitly destroy a detached entity (and its subtree).
+ * Fails with PANTO_ERR_INVALID_STATE if `detached_part` is the root or still
+ * attached to a parent. After PANTO_OK, the handle is immediately invalid.
+ */
+PANTO_API panto_status_t panto_part_destroy(panto_part_t *detached_part,
+                                            panto_error_t *err);
+
+/**
+ * Insert `detached_child` into `parent` at position `idx` (0..child_count).
+ * Requirements:
+ *  - `parent` must be PANTO_PART_MULTIPART, or PANTO_PART_MESSAGE with 0 children.
+ *  - `detached_child` must belong to the same `panto_doc_t` and be detached.
+ *  - Must not create a cycle.
+ */
+PANTO_API panto_status_t panto_part_insert_child(panto_part_t *parent,
+                                                 size_t idx,
+                                                 panto_part_t *detached_child,
+                                                 panto_error_t *err);
+
+/**
+ * Remove and immediately destroy the child at `idx` (and its subtree).
+ * Any pointers previously obtained to the removed child become invalid.
+ */
+PANTO_API panto_status_t panto_part_remove_child(panto_part_t *parent,
+                                                 size_t idx,
+                                                 panto_error_t *err);
+
+/**
+ * Unlink the child at `idx` without destroying it, returning the now-detached
+ * handle in `*out_detached` for reparenting, undo stacks, or later
+ * panto_part_destroy().
+ */
+PANTO_API panto_status_t panto_part_detach_child(panto_part_t *parent,
+                                                 size_t idx,
+                                                 panto_part_t **out_detached,
+                                                 panto_error_t *err);
+
+/** Reorder a child within the same PANTO_PART_MULTIPART parent. */
+PANTO_API panto_status_t panto_part_move_child(panto_part_t *parent,
+                                               size_t from_idx,
+                                               size_t to_idx,
+                                               panto_error_t *err);
 
 /* ========================================================================= *
  *  Stateless Content-Transfer-Encoding Codecs                               *

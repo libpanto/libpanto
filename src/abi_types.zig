@@ -29,6 +29,17 @@ pub const PantoCTE = enum(u32) {
     _,
 };
 
+pub const PantoPartKind = enum(u32) {
+    leaf = 0,
+    multipart = 1,
+    message = 2,
+    _,
+};
+
+pub const PantoDoc = opaque {};
+
+pub const PantoPart = opaque {};
+
 pub const PantoSlice = extern struct {
     ptr: ?[*]const u8,
     len: usize,
