@@ -132,3 +132,25 @@ test "C ABI: panto_header_t matches PantoHeader" {
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "span")), @sizeOf(@FieldType(abi.PantoHeader, "span")));
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_header_t, "is_dirty")), @sizeOf(@FieldType(abi.PantoHeader, "is_dirty")));
 }
+
+test "C ABI: panto_line_ending_t, write flags, and panto_write_options_t" {
+    try std.testing.expectEqual(@sizeOf(c.panto_line_ending_t), @sizeOf(abi.PantoLineEnding));
+    try std.testing.expectEqual(@alignOf(c.panto_line_ending_t), @alignOf(abi.PantoLineEnding));
+    try std.testing.expectEqual(@as(u32, c.PANTO_EOL_PRESERVE), @backingInt(abi.PantoLineEnding.preserve));
+    try std.testing.expectEqual(@as(u32, c.PANTO_EOL_CRLF), @backingInt(abi.PantoLineEnding.crlf));
+    try std.testing.expectEqual(@as(u32, c.PANTO_EOL_LF), @backingInt(abi.PantoLineEnding.lf));
+
+    try std.testing.expectEqual(@as(u32, c.PANTO_WRITE_FLAG_LOSSLESS), abi.PantoWriteFlags.lossless);
+    try std.testing.expectEqual(@as(u32, c.PANTO_WRITE_FLAG_CANONICALIZE), abi.PantoWriteFlags.canonicalize);
+    try std.testing.expectEqual(@as(u32, c.PANTO_WRITE_FLAG_ENSURE_MIME_VERSION), abi.PantoWriteFlags.ensure_mime_version);
+    try std.testing.expectEqual(@as(u32, c.PANTO_WRITE_FLAG_REGENERATE_COLLIDING_BOUNDARY), abi.PantoWriteFlags.regenerate_colliding_boundary);
+
+    try std.testing.expectEqual(@sizeOf(c.panto_write_options_t), @sizeOf(abi.PantoWriteOptions));
+    try std.testing.expectEqual(@alignOf(c.panto_write_options_t), @alignOf(abi.PantoWriteOptions));
+    try std.testing.expectEqual(@offsetOf(c.panto_write_options_t, "struct_size"), @offsetOf(abi.PantoWriteOptions, "struct_size"));
+    try std.testing.expectEqual(@offsetOf(c.panto_write_options_t, "flags"), @offsetOf(abi.PantoWriteOptions, "flags"));
+    try std.testing.expectEqual(@offsetOf(c.panto_write_options_t, "line_ending"), @offsetOf(abi.PantoWriteOptions, "line_ending"));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_write_options_t, "struct_size")), @sizeOf(@FieldType(abi.PantoWriteOptions, "struct_size")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_write_options_t, "flags")), @sizeOf(@FieldType(abi.PantoWriteOptions, "flags")));
+    try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_write_options_t, "line_ending")), @sizeOf(@FieldType(abi.PantoWriteOptions, "line_ending")));
+}

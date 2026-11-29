@@ -36,6 +36,26 @@ pub const PantoPartKind = enum(u32) {
     _,
 };
 
+pub const PantoLineEnding = enum(u32) {
+    preserve = 0,
+    crlf = 1,
+    lf = 2,
+    _,
+};
+
+pub const PantoWriteFlags = struct {
+    pub const lossless: u32 = 0;
+    pub const canonicalize: u32 = 1 << 0;
+    pub const ensure_mime_version: u32 = 1 << 1;
+    pub const regenerate_colliding_boundary: u32 = 1 << 2;
+};
+
+pub const PantoWriteOptions = extern struct {
+    struct_size: u32,
+    flags: u32,
+    line_ending: PantoLineEnding,
+};
+
 pub const PantoDoc = opaque {};
 
 pub const PantoPart = opaque {};

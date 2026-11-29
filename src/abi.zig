@@ -10,6 +10,9 @@ const writerlib = @import("writer.zig");
 pub const PantoStatus = types.PantoStatus;
 pub const PantoCTE = types.PantoCTE;
 pub const PantoPartKind = types.PantoPartKind;
+pub const PantoLineEnding = types.PantoLineEnding;
+pub const PantoWriteFlags = types.PantoWriteFlags;
+pub const PantoWriteOptions = types.PantoWriteOptions;
 pub const PantoDoc = types.PantoDoc;
 pub const PantoPart = types.PantoPart;
 pub const PantoHeader = types.PantoHeader;
@@ -1408,6 +1411,7 @@ test {
     _ = @import("allocator.zig");
     _ = @import("doc.zig");
     _ = @import("headers.zig");
+    _ = @import("serializer.zig");
     _ = @import("writer.zig");
     _ = @import("cte.zig");
 }

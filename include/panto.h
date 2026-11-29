@@ -99,6 +99,30 @@ enum {
     PANTO_CTE_UNKNOWN          = 6u  /* non-standard/x-token CTE preserved losslessly */
 };
 
+/**
+ * Line-ending policy when serializing dirty or canonicalized sections.
+ */
+typedef uint32_t panto_line_ending_t;
+enum {
+    PANTO_EOL_PRESERVE = 0u, /* preserve original on clean spans; emit CRLF on dirty spans */
+    PANTO_EOL_CRLF     = 1u, /* canonical RFC 5322 CRLF ("\r\n") */
+    PANTO_EOL_LF       = 2u  /* Unix LF ("\n") */
+};
+
+/**
+ * Write option flags (bitmask).
+ */
+enum {
+    /** Default: emit clean subtrees, headers, and encoded bodies verbatim. */
+    PANTO_WRITE_FLAG_LOSSLESS                      = 0u,
+    /** Ignore cached raw spans and re-serialize every header and part cleanly. */
+    PANTO_WRITE_FLAG_CANONICALIZE                  = 1u << 0,
+    /** Insert "MIME-Version: 1.0" on the root entity if absent when writing. */
+    PANTO_WRITE_FLAG_ENSURE_MIME_VERSION           = 1u << 1,
+    /** Auto-regenerate a multipart boundary if a dirty child body collides with it. */
+    PANTO_WRITE_FLAG_REGENERATE_COLLIDING_BOUNDARY = 1u << 2
+};
+
 /* ========================================================================= *
  *  Fundamental Value Types                                                  *
  * ========================================================================= */
@@ -187,6 +211,16 @@ typedef struct {
     bool          is_dirty;    /* true if added or modified since parse */
 } panto_header_t;
 
+/**
+ * Configuration for serializing a document or subtree.
+ * Initialize with panto_write_options_init() before overriding fields.
+ */
+typedef struct {
+    uint32_t            struct_size; /* must be sizeof(panto_write_options_t) */
+    uint32_t            flags;       /* bitmask of PANTO_WRITE_FLAG_* */
+    panto_line_ending_t line_ending; /* default: PANTO_EOL_PRESERVE */
+} panto_write_options_t;
+
 /* ========================================================================= *
  *  Initialization & Utility Helpers                                         *
  * ========================================================================= */
@@ -196,6 +230,9 @@ PANTO_API void panto_error_init(panto_error_t *err);
 
 /** Return a static, NUL-terminated English name/summary for a panto_status_t. */
 PANTO_API const char *panto_status_string(panto_status_t code);
+
+/** Populate panto_write_options_t with lossless defaults. */
+PANTO_API void panto_write_options_init(panto_write_options_t *opts);
 
 /**
  * Free a panto_bytes_t returned by the library.
@@ -490,6 +527,40 @@ PANTO_API panto_status_t panto_part_set_body_raw(panto_part_t *part,
                                                  panto_slice_t encoded_bytes,
                                                  panto_cte_t cte,
                                                  panto_error_t *err);
+
+/* ========================================================================= *
+ *  Serialization                                                            *
+ * ========================================================================= */
+
+/**
+ * Serialize the complete document to `writer`.
+ * All headers, encodings, and boundary collisions are validated before writing
+ * so validation errors fail before emitting partial output.
+ * `opts` may be NULL to use lossless defaults.
+ */
+PANTO_API panto_status_t panto_doc_write(const panto_doc_t *doc,
+                                         const panto_write_options_t *opts,
+                                         panto_writer_t writer,
+                                         panto_error_t *err);
+
+/**
+ * Convenience wrapper around panto_doc_write() returning a caller-owned buffer.
+ * Free with panto_bytes_free().
+ */
+PANTO_API panto_status_t panto_doc_write_to_bytes(const panto_doc_t *doc,
+                                                  const panto_write_options_t *opts,
+                                                  const panto_allocator_t *allocator,
+                                                  panto_bytes_t *out_bytes,
+                                                  panto_error_t *err);
+
+/**
+ * Serialize a single entity subtree (headers + body/children) to `writer`.
+ * Useful for extracting an encapsulated message/rfc822 or previewing a part.
+ */
+PANTO_API panto_status_t panto_part_write(const panto_part_t *part,
+                                          const panto_write_options_t *opts,
+                                          panto_writer_t writer,
+                                          panto_error_t *err);
 
 /* ========================================================================= *
  *  Stateless Content-Transfer-Encoding Codecs                               *

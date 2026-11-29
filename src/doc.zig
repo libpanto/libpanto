@@ -23,6 +23,7 @@ pub const Document = struct {
     backing: alloc.BackingAllocator,
     arena: std.heap.ArenaAllocator,
     root: *Part,
+    source: []const u8,
 
     pub fn create(raw_allocator: ?*const abi_types.PantoAllocator, root_kind: abi_types.PantoPartKind) Error!*Document {
         try validateKind(root_kind);
@@ -31,6 +32,7 @@ pub const Document = struct {
 
         const doc = try backing.allocator().create(Document);
         doc.backing = backing;
+        doc.source = "";
 
         errdefer {
             var b = doc.backing;
