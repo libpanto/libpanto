@@ -2,6 +2,8 @@ const alloc = @import("allocator.zig");
 const abi_types = @import("abi_types.zig");
 const std = @import("std");
 const headers = @import("headers.zig");
+const ctelib = @import("cte.zig");
+const writerlib = @import("writer.zig");
 
 pub const Error = error{
     AbiMismatch,
@@ -11,6 +13,10 @@ pub const Error = error{
     NotFound,
     OutOfRange,
     OutOfMemory,
+    UnsupportedEncoding,
+    EncodingViolation,
+    InvalidSyntax,
+    WriteFailed,
 };
 
 pub const Document = struct {
@@ -96,6 +102,12 @@ pub const Document = struct {
     }
 };
 
+pub const Body = union(enum) {
+    empty,
+    raw: []const u8,
+    decoded: []const u8,
+};
+
 pub const Part = struct {
     doc: *Document,
     kind: abi_types.PantoPartKind,
@@ -108,6 +120,14 @@ pub const Part = struct {
     body_span: abi_types.PantoSpan = .{ .offset = 0, .len = 0, .valid = false },
     headers: std.ArrayList(headers.Header) = .empty,
     headers_dirty: bool = false,
+
+    boundary: []const u8 = "",
+    preamble: []const u8 = "",
+    epilogue: []const u8 = "",
+    boundary_dirty: bool = false,
+
+    body: Body = .empty,
+    body_dirty: bool = false,
 
     pub fn insertChild(self: *Part, idx: usize, child: *Part) Error!void {
         if (child.doc != self.doc) {
@@ -360,6 +380,209 @@ pub const Part = struct {
         if (removed) {
             self.headers_dirty = true;
             self.markDirty();
+        }
+    }
+
+    pub fn setBoundary(self: *Part, boundary: []const u8) Error!void {
+        if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
+            return Error.InvalidState;
+        }
+
+        if (boundary.len > 70) {
+            return Error.InvalidArgument;
+        }
+
+        if (boundary.len > 0) {
+            // last char must be bcharnospace.
+            if (!isBcharNoSpace(boundary[boundary.len - 1])) {
+                return Error.InvalidArgument;
+            }
+
+            for (boundary[0 .. boundary.len - 1]) |c| {
+                if (c != ' ' and !isBcharNoSpace(c)) {
+                    return Error.InvalidArgument;
+                }
+            }
+        }
+
+        if (boundary.len == 0) {
+            self.boundary = "";
+        } else {
+            self.boundary = try self.doc.arena.allocator().dupe(u8, boundary);
+        }
+
+        self.boundary_dirty = true;
+        self.markDirty();
+    }
+
+    pub fn setPreamble(self: *Part, preamble: []const u8) Error!void {
+        if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
+            return Error.InvalidState;
+        }
+
+        if (preamble.len > 0) {
+            self.preamble = try self.doc.arena.allocator().dupe(u8, preamble);
+        } else {
+            self.preamble = "";
+        }
+
+        self.boundary_dirty = true;
+        self.markDirty();
+    }
+
+    pub fn setEpilogue(self: *Part, epilogue: []const u8) Error!void {
+        if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
+            return Error.InvalidState;
+        }
+
+        if (epilogue.len > 0) {
+            self.epilogue = try self.doc.arena.allocator().dupe(u8, epilogue);
+        } else {
+            self.epilogue = "";
+        }
+
+        self.boundary_dirty = true;
+        self.markDirty();
+    }
+
+    fn isBcharNoSpace(c: u8) bool {
+        return switch (c) {
+            '0'...'9',
+            'A'...'Z',
+            'a'...'z',
+            '\'',
+            '(',
+            ')',
+            '+',
+            '_',
+            ',',
+            '-',
+            '.',
+            '/',
+            ':',
+            '=',
+            '?',
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn cteRaw(self: *const Part) []const u8 {
+        const idx = self.findHeader("Content-Transfer-Encoding", 0) orelse return "";
+        return self.headers.items[idx].value;
+    }
+
+    pub fn cte(self: *const Part) abi_types.PantoCTE {
+        const v = std.mem.trim(u8, self.cteRaw(), " \t");
+
+        if (v.len == 0) {
+            // default per RFC 2045 6.1
+            return abi_types.PantoCTE.cte_7bit;
+        }
+
+        if (std.ascii.eqlIgnoreCase(v, "7bit")) {
+            return abi_types.PantoCTE.cte_7bit;
+        }
+        if (std.ascii.eqlIgnoreCase(v, "8bit")) {
+            return abi_types.PantoCTE.cte_8bit;
+        }
+
+        if (std.ascii.eqlIgnoreCase(v, "base64")) {
+            return abi_types.PantoCTE.cte_base64;
+        }
+
+        if (std.ascii.eqlIgnoreCase(v, "binary")) {
+            return abi_types.PantoCTE.cte_binary;
+        }
+
+        if (std.ascii.eqlIgnoreCase(v, "quoted-printable")) {
+            return abi_types.PantoCTE.cte_quoted_printable;
+        }
+
+        return abi_types.PantoCTE.cte_unknown;
+    }
+
+    pub fn bodyRaw(self: *const Part) []const u8 {
+        if (self.kind != .leaf) {
+            return "";
+        }
+
+        return switch (self.body) {
+            .raw => |bytes| bytes,
+            .empty, .decoded => "",
+        };
+    }
+
+    fn cteName(value: abi_types.PantoCTE) []const u8 {
+        return switch (value) {
+            .cte_7bit => "7bit",
+            .cte_8bit => "8bit",
+            .cte_base64 => "base64",
+            .cte_quoted_printable => "quoted-printable",
+            .cte_binary => "binary",
+            else => unreachable,
+        };
+    }
+
+    pub fn setBodyDecoded(self: *Part, decoded_bytes: []const u8, target_cte: abi_types.PantoCTE) Error!void {
+        if (self.kind != .leaf or self.destroyed) {
+            return Error.InvalidState;
+        }
+
+        const resolved_cte: abi_types.PantoCTE = switch (target_cte) {
+            .cte_auto => ctelib.selectAuto(decoded_bytes),
+            .cte_7bit, .cte_8bit, .cte_binary, .cte_quoted_printable, .cte_base64 => target_cte,
+            .cte_unknown, _ => return Error.UnsupportedEncoding,
+        };
+
+        const dup = if (decoded_bytes.len == 0) "" else try self.doc.arena.allocator().dupe(u8, decoded_bytes);
+        try self.setHeader("Content-Transfer-Encoding", cteName(resolved_cte));
+
+        self.body = .{ .decoded = dup };
+        self.body_span = .{ .offset = 0, .len = 0, .valid = false };
+        self.body_dirty = true;
+        self.markDirty();
+    }
+
+    pub fn setBodyRaw(self: *Part, encoded_bytes: []const u8, encoding: abi_types.PantoCTE) Error!void {
+        if (self.kind != .leaf or self.destroyed) {
+            return Error.InvalidState;
+        }
+
+        switch (encoding) {
+            .cte_7bit, .cte_8bit, .cte_binary, .cte_quoted_printable, .cte_base64 => {
+                try self.setHeader("Content-Transfer-Encoding", cteName(encoding));
+            },
+            .cte_auto, .cte_unknown => {
+                // Leave any existing Content-Transfer-Encoding header untouched (useful for custom/x-token CTEs).
+            },
+            _ => return Error.UnsupportedEncoding,
+        }
+
+        const dup = if (encoded_bytes.len == 0) "" else try self.doc.arena.allocator().dupe(u8, encoded_bytes);
+        self.body = .{ .raw = dup };
+        self.body_span = .{ .offset = 0, .len = 0, .valid = false };
+        self.body_dirty = true;
+        self.markDirty();
+    }
+
+    pub fn decodeBodyToWriter(self: *const Part, w: *writerlib.Writer) Error!void {
+        if (self.kind != .leaf or self.destroyed) {
+            return Error.InvalidState;
+        }
+
+        switch (self.body) {
+            .empty => {},
+            .decoded => |bytes| {
+                try w.writeAll(bytes);
+            },
+            .raw => |bytes| {
+                const encoding = self.cte();
+                if (encoding == .cte_unknown) {
+                    return Error.UnsupportedEncoding;
+                }
+                try ctelib.decode(encoding, bytes, w);
+            },
         }
     }
 
@@ -641,4 +864,113 @@ test "Part header operations: add, insert, find, set, setAt, removeAt, removeAll
     try child.removeAllHeaders("X-TAG");
     try std.testing.expectEqual(@as(usize, 3), child.headers.items.len);
     try std.testing.expect(child.findHeader("x-tag", 0) == null);
+}
+
+test "Part multipart framing metadata: boundary, preamble, epilogue" {
+    const doc = try Document.create(null, .multipart);
+    defer doc.destroy();
+
+    const leaf = try doc.createPart(.leaf);
+    try doc.root.insertChild(0, leaf);
+
+    // Non-multipart rejects setBoundary/setPreamble/setEpilogue
+    try std.testing.expectError(Error.InvalidState, leaf.setBoundary("abc"));
+    try std.testing.expectError(Error.InvalidState, leaf.setPreamble("pre"));
+    try std.testing.expectError(Error.InvalidState, leaf.setEpilogue("epi"));
+
+    // Valid RFC 2046 boundaries (including inner space and max 70 chars)
+    try doc.root.setBoundary("----=_Part 001'()+,-./:=?");
+    try std.testing.expectEqualStrings("----=_Part 001'()+,-./:=?", doc.root.boundary);
+    try std.testing.expect(doc.root.boundary_dirty);
+
+    const exact70: [70]u8 = @splat('b');
+    try doc.root.setBoundary(&exact70);
+    try std.testing.expectEqualStrings(&exact70, doc.root.boundary);
+
+    // Empty slice clears explicit boundary
+    try doc.root.setBoundary("");
+    try std.testing.expectEqualStrings("", doc.root.boundary);
+
+    // Invalid boundaries: >70 chars, trailing space, illegal char
+    const over70: [71]u8 = @splat('b');
+    try std.testing.expectError(Error.InvalidArgument, doc.root.setBoundary(&over70));
+    try std.testing.expectError(Error.InvalidArgument, doc.root.setBoundary("trailing "));
+    try std.testing.expectError(Error.InvalidArgument, doc.root.setBoundary("bad;char"));
+
+    // Preamble and epilogue
+    try doc.root.setPreamble("This is a multi-part message in MIME format.\r\n");
+    try doc.root.setEpilogue("Trailing epilogue\r\n");
+    try std.testing.expectEqualStrings("This is a multi-part message in MIME format.\r\n", doc.root.preamble);
+    try std.testing.expectEqualStrings("Trailing epilogue\r\n", doc.root.epilogue);
+}
+
+test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBodyToWriter" {
+    const MockSink = struct {
+        buf: [256]u8 = @splat(0),
+        len: usize = 0,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+
+        fn pantoWriter(self: *@This()) abi_types.PantoWriter {
+            return .{
+                .struct_size = @sizeOf(abi_types.PantoWriter),
+                .ctx = self,
+                .write = &writeCb,
+            };
+        }
+    };
+
+    const doc = try Document.create(null, .multipart);
+    defer doc.destroy();
+
+    const leaf = try doc.createPart(.leaf);
+    try doc.root.insertChild(0, leaf);
+
+    // Default CTE is 7bit when no header is present
+    try std.testing.expectEqual(abi_types.PantoCTE.cte_7bit, leaf.cte());
+    try std.testing.expectEqualStrings("", leaf.cteRaw());
+    try std.testing.expectEqualStrings("", leaf.bodyRaw());
+
+    // setBodyDecoded with .cte_auto picks base64 for binary with NUL and sets header
+    const bin_payload = "\x89PNG\r\n\x1a\n\x00";
+    try leaf.setBodyDecoded(bin_payload, .cte_auto);
+    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, leaf.cte());
+    try std.testing.expectEqualStrings("base64", leaf.cteRaw());
+    try std.testing.expectEqualStrings("", leaf.bodyRaw()); // decoded body is not raw-resident
+
+    var sink1 = MockSink{};
+    var w1 = try writerlib.Writer.init(sink1.pantoWriter());
+    try leaf.decodeBodyToWriter(&w1);
+    try std.testing.expectEqualSlices(u8, bin_payload, sink1.buf[0..sink1.len]);
+
+    // setBodyRaw stores pre-encoded base64 and decodeBodyToWriter decodes it
+    try leaf.setBodyRaw("Zm9v\r\nYmFy", .cte_base64);
+    try std.testing.expectEqualStrings("Zm9v\r\nYmFy", leaf.bodyRaw());
+    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, leaf.cte());
+
+    var sink2 = MockSink{};
+    var w2 = try writerlib.Writer.init(sink2.pantoWriter());
+    try leaf.decodeBodyToWriter(&w2);
+    try std.testing.expectEqualStrings("foobar", sink2.buf[0..sink2.len]);
+
+    // Custom/unknown CTE preserves raw bytes and decodeBodyToWriter returns UnsupportedEncoding
+    try leaf.setHeader("Content-Transfer-Encoding", "x-custom-cte");
+    try leaf.setBodyRaw("custom-bytes", .cte_unknown);
+    try std.testing.expectEqual(abi_types.PantoCTE.cte_unknown, leaf.cte());
+    try std.testing.expectEqualStrings("x-custom-cte", leaf.cteRaw());
+    try std.testing.expectEqualStrings("custom-bytes", leaf.bodyRaw());
+
+    var sink3 = MockSink{};
+    var w3 = try writerlib.Writer.init(sink3.pantoWriter());
+    try std.testing.expectError(Error.UnsupportedEncoding, leaf.decodeBodyToWriter(&w3));
+
+    // Non-leaf rejects body setters & decoder
+    try std.testing.expectError(Error.InvalidState, doc.root.setBodyDecoded("x", .cte_7bit));
+    try std.testing.expectError(Error.InvalidState, doc.root.setBodyRaw("x", .cte_7bit));
+    try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&w3));
 }

@@ -2,6 +2,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const types = @import("abi_types.zig");
+const alloclib = @import("allocator.zig");
 const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
 const writerlib = @import("writer.zig");
@@ -585,6 +586,268 @@ export fn panto_part_header_remove_all(
     return .ok;
 }
 
+// ========================================================================= //
+//  Multipart Framing Metadata (PANTO_PART_MULTIPART)                        //
+// ========================================================================= //
+
+export fn panto_part_boundary(part: ?*const PantoPart) PantoSlice {
+    const raw = part orelse return PantoSlice.empty;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.kind != .multipart) {
+        return PantoSlice.empty;
+    }
+    return PantoSlice.fromSlice(p.boundary);
+}
+
+export fn panto_part_set_boundary(
+    part: ?*PantoPart,
+    boundary: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const b_slice = boundary.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "boundary.ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setBoundary(b_slice) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_preamble(part: ?*const PantoPart) PantoSlice {
+    const raw = part orelse return PantoSlice.empty;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.kind != .multipart) {
+        return PantoSlice.empty;
+    }
+    return PantoSlice.fromSlice(p.preamble);
+}
+
+export fn panto_part_set_preamble(
+    part: ?*PantoPart,
+    preamble: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const pre_slice = preamble.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "preamble.ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setPreamble(pre_slice) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_epilogue(part: ?*const PantoPart) PantoSlice {
+    const raw = part orelse return PantoSlice.empty;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.kind != .multipart) {
+        return PantoSlice.empty;
+    }
+    return PantoSlice.fromSlice(p.epilogue);
+}
+
+export fn panto_part_set_epilogue(
+    part: ?*PantoPart,
+    epilogue: PantoSlice,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const epi_slice = epilogue.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "epilogue.ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setEpilogue(epi_slice) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+// ========================================================================= //
+//  Leaf Body Access & Content-Transfer-Encoding                             //
+// ========================================================================= //
+
+export fn panto_part_cte(part: ?*const PantoPart) PantoCTE {
+    const raw = part orelse return .cte_7bit;
+    return doclib.Part.fromOpaqueConst(raw).cte();
+}
+
+export fn panto_part_cte_raw(part: ?*const PantoPart) PantoSlice {
+    const raw = part orelse return PantoSlice.empty;
+    return PantoSlice.fromSlice(doclib.Part.fromOpaqueConst(raw).cteRaw());
+}
+
+export fn panto_part_body_raw(part: ?*const PantoPart) PantoSlice {
+    const raw = part orelse return PantoSlice.empty;
+    return PantoSlice.fromSlice(doclib.Part.fromOpaqueConst(raw).bodyRaw());
+}
+
+export fn panto_part_decode_body_to_writer(
+    part: ?*const PantoPart,
+    writer: PantoWriter,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+
+    var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
+    };
+
+    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w) catch |e| {
+        if (e == error.WriteFailed) {
+            return setError(err, w.last_status, "write callback failed");
+        }
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_decode_body_to_bytes(
+    part: ?*const PantoPart,
+    allocator: ?*const PantoAllocator,
+    out_bytes: ?*PantoBytes,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_bytes orelse {
+        return setError(err, .err_invalid_arg, "out_bytes is null");
+    };
+    out.* = .{ .ptr = null, .len = 0 };
+
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+
+    // Validate optional custom allocator upfront.
+    var backing = alloclib.BackingAllocator.init(allocator) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid allocator struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "allocator missing alloc/free callback"),
+    };
+    const scratch_alloc = backing.allocator();
+
+    const CollectCtx = struct {
+        alloc: std.mem.Allocator,
+        list: std.ArrayList(u8) = .empty,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (len == 0) {
+                return .ok;
+            }
+            self.list.appendSlice(self.alloc, data.?[0..len]) catch {
+                return .err_oom;
+            };
+            return .ok;
+        }
+    };
+
+    var collect: CollectCtx = .{ .alloc = scratch_alloc };
+    defer collect.list.deinit(scratch_alloc);
+
+    var w = writerlib.Writer.init(.{
+        .struct_size = @sizeOf(PantoWriter),
+        .ctx = &collect,
+        .write = &CollectCtx.writeCb,
+    }) catch unreachable;
+
+    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w) catch |e| {
+        if (e == error.WriteFailed) {
+            return setError(err, w.last_status, "out of memory while decoding body");
+        }
+        return mapDocError(err, e);
+    };
+
+    if (collect.list.items.len == 0) {
+        return .ok;
+    }
+
+    if (backing.custom_allocator) |custom| {
+        // Allocate raw unheaded buffer directly via C alloc so panto_bytes_free works 1:1.
+        const raw_ptr = custom.alloc.?(custom.ctx, collect.list.items.len) orelse {
+            return setError(err, .err_oom, "out of memory");
+        };
+        const dst: [*]u8 = @ptrCast(raw_ptr);
+        @memcpy(dst[0..collect.list.items.len], collect.list.items);
+        out.* = .{ .ptr = dst, .len = collect.list.items.len };
+    } else {
+        const owned = collect.list.toOwnedSlice(scratch_alloc) catch {
+            return setError(err, .err_oom, "out of memory");
+        };
+        out.* = .{ .ptr = owned.ptr, .len = owned.len };
+    }
+
+    return .ok;
+}
+
+export fn panto_part_set_body_decoded(
+    part: ?*PantoPart,
+    decoded_bytes: PantoSlice,
+    target_cte: PantoCTE,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const bytes = decoded_bytes.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "decoded_bytes.ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setBodyDecoded(bytes, target_cte) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
+export fn panto_part_set_body_raw(
+    part: ?*PantoPart,
+    encoded_bytes: PantoSlice,
+    cte: PantoCTE,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const bytes = encoded_bytes.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "encoded_bytes.ptr is null with non-zero len");
+    };
+
+    doclib.Part.fromOpaque(p_raw).setBodyRaw(bytes, cte) catch |e| {
+        return mapDocError(err, e);
+    };
+    return .ok;
+}
+
 fn prepareError(err: ?*PantoError) bool {
     if (err) |e| {
         if (e.struct_size != @sizeOf(PantoError)) {
@@ -604,6 +867,10 @@ fn mapDocError(err: ?*PantoError, e: doclib.Error) PantoStatus {
         error.NotFound => setError(err, .err_not_found, "not found"),
         error.OutOfRange => setError(err, .err_out_of_range, "index out of range"),
         error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+        error.UnsupportedEncoding => setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding"),
+        error.EncodingViolation => setError(err, .err_encoding_violation, "Content-Transfer-Encoding violation"),
+        error.InvalidSyntax => setError(err, .err_syntax, "MIME syntax error"),
+        error.WriteFailed => setError(err, .err_io, "I/O callback error"),
     };
 }
 
@@ -1048,6 +1315,93 @@ test "panto_part_header C ABI operations" {
     try std.testing.expectEqual(PantoStatus.ok, panto_part_header_remove_at(root, 0, &err));
     try std.testing.expectEqual(PantoStatus.ok, panto_part_header_remove_all(root, PantoSlice.fromSlice("CONTENT-TYPE"), &err));
     try std.testing.expectEqual(@as(usize, 0), panto_part_header_count(root));
+}
+
+test "panto_part multipart metadata and leaf body C ABI operations" {
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_new(null, .multipart, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const mp = panto_doc_root(doc).?;
+    var leaf: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &leaf, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_insert_child(mp, 0, leaf, &err));
+
+    // Multipart metadata getters/setters
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_boundary(mp, PantoSlice.fromSlice("bound-123"), &err));
+    try std.testing.expectEqualStrings("bound-123", panto_part_boundary(mp).toSlice().?);
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_preamble(mp, PantoSlice.fromSlice("pre\r\n"), &err));
+    try std.testing.expectEqualStrings("pre\r\n", panto_part_preamble(mp).toSlice().?);
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_epilogue(mp, PantoSlice.fromSlice("epi\r\n"), &err));
+    try std.testing.expectEqualStrings("epi\r\n", panto_part_epilogue(mp).toSlice().?);
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_part_set_boundary(leaf, PantoSlice.fromSlice("x"), &err));
+    try std.testing.expectEqual(@as(usize, 0), panto_part_boundary(leaf).len);
+
+    // Leaf body set_body_decoded + decode_body_to_bytes (default allocator)
+    const msg = "Hello, Pantomime!\r\n";
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_body_decoded(leaf, PantoSlice.fromSlice(msg), .cte_auto, &err));
+    try std.testing.expectEqual(PantoCTE.cte_7bit, panto_part_cte(leaf));
+    try std.testing.expectEqualStrings("7bit", panto_part_cte_raw(leaf).toSlice().?);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_body_raw(leaf).len);
+
+    var decoded_bytes: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_decode_body_to_bytes(leaf, null, &decoded_bytes, &err));
+    defer panto_bytes_free(null, decoded_bytes);
+    try std.testing.expectEqualStrings(msg, decoded_bytes.ptr.?[0..decoded_bytes.len]);
+
+    // Leaf body set_body_raw (base64) + decode_body_to_bytes with custom allocator
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_body_raw(leaf, PantoSlice.fromSlice("Zm9vYmFy"), .cte_base64, &err));
+    try std.testing.expectEqual(PantoCTE.cte_base64, panto_part_cte(leaf));
+    try std.testing.expectEqualStrings("Zm9vYmFy", panto_part_body_raw(leaf).toSlice().?);
+
+    const CustomAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+
+        const Meta = struct {
+            total: usize,
+        };
+
+        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const total = @sizeOf(Meta) + size;
+            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch {
+                return null;
+            };
+            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
+            meta.total = total;
+            self.allocs += 1;
+            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const p: [*]u8 = @ptrCast(ptr orelse return);
+            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
+            const meta: *const Meta = @ptrCast(base);
+            self.backing.free(base[0..meta.total]);
+            self.frees += 1;
+        }
+    };
+
+    var mock: CustomAlloc = .{ .backing = std.testing.allocator };
+    const custom: PantoAllocator = .{
+        .struct_size = @sizeOf(PantoAllocator),
+        .ctx = &mock,
+        .alloc = &CustomAlloc.allocCb,
+        .realloc = null,
+        .free = &CustomAlloc.freeCb,
+    };
+
+    var custom_out: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_decode_body_to_bytes(leaf, &custom, &custom_out, &err));
+    try std.testing.expectEqualStrings("foobar", custom_out.ptr.?[0..custom_out.len]);
+    panto_bytes_free(&custom, custom_out);
+    try std.testing.expectEqual(mock.allocs, mock.frees);
 }
 
 test {

@@ -396,6 +396,102 @@ PANTO_API panto_status_t panto_part_header_remove_all(panto_part_t *part,
                                                       panto_error_t *err);
 
 /* ========================================================================= *
+ *  Multipart Framing Metadata (PANTO_PART_MULTIPART)                        *
+ * ========================================================================= */
+
+/** Borrowed boundary string (without leading "--"), or {NULL, 0} if unset/non-multipart. */
+PANTO_API panto_slice_t panto_part_boundary(const panto_part_t *part);
+
+/**
+ * Set an explicit boundary on a PANTO_PART_MULTIPART entity (1..70 RFC 2046 chars).
+ * Passing an empty slice clears the explicit boundary so a collision-free one
+ * is auto-generated at write time. Updates Content-Type's boundary parameter
+ * on write.
+ */
+PANTO_API panto_status_t panto_part_set_boundary(panto_part_t *part,
+                                                 panto_slice_t boundary,
+                                                 panto_error_t *err);
+
+/** Borrowed multipart preamble (bytes before first "--boundary"). */
+PANTO_API panto_slice_t panto_part_preamble(const panto_part_t *part);
+
+/** Set multipart preamble bytes (copied into doc storage). */
+PANTO_API panto_status_t panto_part_set_preamble(panto_part_t *part,
+                                                 panto_slice_t preamble,
+                                                 panto_error_t *err);
+
+/** Borrowed multipart epilogue (bytes after closing "--boundary--"). */
+PANTO_API panto_slice_t panto_part_epilogue(const panto_part_t *part);
+
+/** Set multipart epilogue bytes (copied into doc storage). */
+PANTO_API panto_status_t panto_part_set_epilogue(panto_part_t *part,
+                                                 panto_slice_t epilogue,
+                                                 panto_error_t *err);
+
+/* ========================================================================= *
+ *  Leaf Body Access & Content-Transfer-Encoding                             *
+ * ========================================================================= */
+
+/**
+ * Return the effective Content-Transfer-Encoding of `part`.
+ * Defaults to PANTO_CTE_7BIT if no Content-Transfer-Encoding header is present
+ * (per RFC 2045 Section 6.1), or PANTO_CTE_UNKNOWN for non-standard values.
+ */
+PANTO_API panto_cte_t panto_part_cte(const panto_part_t *part);
+
+/** Return the raw Content-Transfer-Encoding header value slice, or {NULL, 0}. */
+PANTO_API panto_slice_t panto_part_cte_raw(const panto_part_t *part);
+
+/**
+ * Return a borrowed view of the raw transfer-encoded body bytes if currently
+ * resident in memory (always true for parsed leaf parts and parts set via
+ * panto_part_set_body_raw()). Returns {NULL, 0} for non-leaf parts or leaf parts
+ * holding unencoded dirty bytes pending serialization.
+ */
+PANTO_API panto_slice_t panto_part_body_raw(const panto_part_t *part);
+
+/**
+ * Decode a leaf part's body (undoing Content-Transfer-Encoding only; no charset
+ * transcoding) and stream the raw payload octets to `writer`.
+ * Works uniformly whether the part was parsed raw or set via set_body_decoded().
+ * For PANTO_CTE_UNKNOWN, returns PANTO_ERR_UNSUPPORTED_ENCODING (callers may read
+ * the untouched bytes via panto_part_body_raw()).
+ */
+PANTO_API panto_status_t panto_part_decode_body_to_writer(const panto_part_t *part,
+                                                          panto_writer_t writer,
+                                                          panto_error_t *err);
+
+/**
+ * Convenience wrapper around panto_part_decode_body_to_writer() that allocates
+ * and returns a caller-owned buffer. Free with panto_bytes_free().
+ */
+PANTO_API panto_status_t panto_part_decode_body_to_bytes(const panto_part_t *part,
+                                                         const panto_allocator_t *allocator,
+                                                         panto_bytes_t *out_bytes,
+                                                         panto_error_t *err);
+
+/**
+ * Replace a PANTO_PART_LEAF entity's payload with raw unencoded bytes.
+ * Bytes are copied into document storage and encoded according to `target_cte`
+ * (or RFC-compliant auto-selection when target_cte == PANTO_CTE_AUTO).
+ * Updates the part's Content-Transfer-Encoding header accordingly.
+ */
+PANTO_API panto_status_t panto_part_set_body_decoded(panto_part_t *part,
+                                                     panto_slice_t decoded_bytes,
+                                                     panto_cte_t target_cte,
+                                                     panto_error_t *err);
+
+/**
+ * Replace a PANTO_PART_LEAF entity's payload with caller-provided pre-encoded
+ * bytes matching `cte`. Useful for lossless injection or custom transfer
+ * encodings without re-encoding.
+ */
+PANTO_API panto_status_t panto_part_set_body_raw(panto_part_t *part,
+                                                 panto_slice_t encoded_bytes,
+                                                 panto_cte_t cte,
+                                                 panto_error_t *err);
+
+/* ========================================================================= *
  *  Stateless Content-Transfer-Encoding Codecs                               *
  * ========================================================================= */
 
