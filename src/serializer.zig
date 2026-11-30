@@ -1,5 +1,6 @@
 const std = @import("std");
 const doclib = @import("doc.zig");
+const headerslib = @import("headers.zig");
 const writerlib = @import("writer.zig");
 const abi_types = @import("abi_types.zig");
 const ctelib = @import("cte.zig");
@@ -32,10 +33,66 @@ pub const Options = struct {
 
 pub const Serializer = struct {
     pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *writerlib.Writer) Error!void {
-        return writePart(doc.root, opts, true, w);
+        try validatePart(doc.root, opts, true);
+        return writePartInner(doc.root, opts, true, w);
     }
 
     pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
+        try validatePart(part, opts, is_root);
+        return writePartInner(part, opts, is_root, w);
+    }
+
+    fn validatePart(part: *const doclib.Part, opts: Options, is_root: bool) Error!void {
+        if (part.destroyed) {
+            return Error.InvalidState;
+        }
+
+        // RFC 2045 6.4: composite types (multipart/*, message/*) cannot use base64 or quoted-printable.
+        if (part.kind == .multipart or part.kind == .message) {
+            const cte = part.cte();
+            if (cte == .cte_base64 or cte == .cte_quoted_printable) {
+                return Error.EncodingViolation;
+            }
+        }
+
+        if (useFastPathWholePart(part, opts, is_root)) {
+            return;
+        }
+
+        switch (part.kind) {
+            .leaf => {
+                if (!opts.canonicalize and !part.body_dirty and part.body_span.valid) {
+                    return;
+                }
+                switch (part.body) {
+                    .empty, .raw => {},
+                    .decoded => |bytes| {
+                        var null_sink = NullSink{};
+                        var nw = writerlib.Writer.init(null_sink.pantoWriter()) catch return Error.InvalidState;
+                        try ctelib.encode(part.cte(), bytes, &nw);
+                    },
+                }
+            },
+            .message => {
+                if (part.children.items.len > 1) {
+                    return Error.InvalidArgument;
+                }
+                if (part.children.items.len == 1) {
+                    try validatePart(part.children.items[0], opts, false);
+                }
+            },
+            .multipart => {
+                for (part.children.items) |child| {
+                    try validatePart(child, opts, false);
+                }
+                var boundary_buf: [70]u8 = undefined;
+                _ = try resolveBoundary(part, opts, &boundary_buf);
+            },
+            _ => return Error.InvalidState,
+        }
+    }
+
+    fn writePartInner(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
         if (part.destroyed) {
             return Error.InvalidState;
         }
@@ -44,21 +101,39 @@ pub const Serializer = struct {
             return w.writeAll(part.doc.source[part.raw_span.offset..][0..part.raw_span.len]);
         }
 
-        // write headers
-        if (useFastPathHeaders(part, opts, is_root)) {
+        var boundary_buf: [70]u8 = undefined;
+        var resolved_boundary: []const u8 = "";
+        if (part.kind == .multipart) {
+            resolved_boundary = try resolveBoundary(part, opts, &boundary_buf);
+        }
+
+        // Write headers
+        const can_use_header_fast_path = useFastPathHeaders(part, opts, is_root) and
+            (part.kind != .multipart or (part.boundary.len > 0 and std.mem.eql(u8, resolved_boundary, part.boundary) and contentTypeHasExactBoundary(part, resolved_boundary)));
+
+        if (can_use_header_fast_path) {
             try w.writeAll(part.doc.source[part.header_span.offset..][0..part.header_span.len]);
         } else {
-            // emit headers
+            var saw_content_type = false;
             for (part.headers.items) |h| {
-                if (!opts.canonicalize and !h.is_dirty and h.span.valid) {
+                if (part.kind == .multipart and !saw_content_type and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
+                    saw_content_type = true;
+                    try writeContentTypeWithBoundary(h, resolved_boundary, opts, part.doc.source, w);
+                } else if (!opts.canonicalize and !h.is_dirty and h.span.valid) {
                     try w.writeAll(part.doc.source[h.span.offset..][0..h.span.len]);
                 } else {
-                    // TODO consider buffering
                     try w.writeAll(h.name);
                     try w.writeAll(": ");
                     try w.writeAll(h.raw_value);
                     try w.writeAll(opts.eol());
                 }
+            }
+
+            if (part.kind == .multipart and !saw_content_type) {
+                try w.writeAll("Content-Type: multipart/mixed; boundary=\"");
+                try w.writeAll(resolved_boundary);
+                try w.writeAll("\"");
+                try w.writeAll(opts.eol());
             }
 
             if (is_root and opts.ensure_mime_version and part.findHeader("MIME-Version", 0) == null) {
@@ -67,13 +142,13 @@ pub const Serializer = struct {
             }
         }
 
-        // separate headers from the body
+        // Separate headers from the body
         try w.writeAll(opts.eol());
 
-        // write body
+        // Write body
         switch (part.kind) {
             .leaf => {
-                if (!opts.canonicalize and part.body_dirty == false and part.body_span.valid) {
+                if (!opts.canonicalize and !part.body_dirty and part.body_span.valid) {
                     return try w.writeAll(part.doc.source[part.body_span.offset..][0..part.body_span.len]);
                 }
 
@@ -89,16 +164,226 @@ pub const Serializer = struct {
                 }
 
                 if (part.children.items.len == 1) {
-                    return try writePart(part.children.items[0], opts, false, w);
+                    return try writePartInner(part.children.items[0], opts, false, w);
                 }
                 return Error.InvalidArgument;
             },
             .multipart => {
-                // TODO implement
-                return Error.InvalidArgument;
+                const eol = opts.eol();
+                if (part.preamble.len > 0) {
+                    try w.writeAll(part.preamble);
+                    if (!std.mem.endsWith(u8, part.preamble, "\n")) {
+                        try w.writeAll(eol);
+                    }
+                }
+
+                for (part.children.items) |child| {
+                    try w.writeAll("--");
+                    try w.writeAll(resolved_boundary);
+                    try w.writeAll(eol);
+                    try writePartInner(child, opts, false, w);
+                    try w.writeAll(eol);
+                }
+
+                try w.writeAll("--");
+                try w.writeAll(resolved_boundary);
+                try w.writeAll("--");
+
+                if (part.epilogue.len > 0) {
+                    try w.writeAll(eol);
+                    try w.writeAll(part.epilogue);
+                }
             },
             _ => return Error.InvalidState,
         }
+    }
+
+    fn resolveBoundary(part: *const doclib.Part, opts: Options, buf: *[70]u8) Error![]const u8 {
+        if (part.boundary.len > 0) {
+            const collides = try boundaryCollides(part, opts, part.boundary);
+            if (!collides) {
+                return part.boundary;
+            }
+            if (!opts.regenerate_colliding_boundary) {
+                return Error.BoundaryCollision;
+            }
+        }
+
+        var counter: u32 = 1;
+        while (counter < 100_000) : (counter += 1) {
+            const candidate = std.fmt.bufPrint(buf, "----=_Part_{x:0>8}", .{counter}) catch return Error.InvalidState;
+            if (!(try boundaryCollides(part, opts, candidate))) {
+                return candidate;
+            }
+        }
+        return Error.BoundaryCollision;
+    }
+
+    fn boundaryCollides(part: *const doclib.Part, opts: Options, boundary: []const u8) Error!bool {
+        if (boundary.len == 0 or boundary.len > 70) {
+            return Error.InvalidSyntax;
+        }
+
+        var needle_buf: [72]u8 = undefined;
+        needle_buf[0] = '-';
+        needle_buf[1] = '-';
+        @memcpy(needle_buf[2..][0..boundary.len], boundary);
+        const needle = needle_buf[0 .. 2 + boundary.len];
+
+        var scanner = ContainsScanner{ .needle = needle };
+        if (part.preamble.len > 0) {
+            scanner.feed(part.preamble);
+            if (scanner.found) {
+                return true;
+            }
+        }
+
+        for (part.children.items) |child| {
+            scanner.resetTail();
+            var w = writerlib.Writer.init(scanner.pantoWriter()) catch return Error.InvalidState;
+            try writePartInner(child, opts, false, &w);
+            if (scanner.found) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn contentTypeHasExactBoundary(part: *const doclib.Part, boundary: []const u8) bool {
+        const idx = part.findHeader("Content-Type", 0) orelse return false;
+        const h = part.headers.items[idx];
+        const range = findBoundaryParamRange(h.raw_value) orelse return false;
+        return std.mem.eql(u8, range.value, boundary);
+    }
+
+    fn writeContentTypeWithBoundary(
+        h: headerslib.Header,
+        boundary: []const u8,
+        opts: Options,
+        source: []const u8,
+        w: *writerlib.Writer,
+    ) Error!void {
+        const existing = findBoundaryParamRange(h.raw_value);
+        if (existing) |range| {
+            if (std.mem.eql(u8, range.value, boundary) and !opts.canonicalize and !h.is_dirty and h.span.valid) {
+                return w.writeAll(source[h.span.offset..][0..h.span.len]);
+            }
+            try w.writeAll(h.name);
+            try w.writeAll(": ");
+            try w.writeAll(h.raw_value[0..range.start]);
+            try w.writeAll("boundary=\"");
+            try w.writeAll(boundary);
+            try w.writeAll("\"");
+            try w.writeAll(h.raw_value[range.end..]);
+            try w.writeAll(opts.eol());
+            return;
+        }
+
+        try w.writeAll(h.name);
+        try w.writeAll(": ");
+        try w.writeAll(h.raw_value);
+        try w.writeAll("; boundary=\"");
+        try w.writeAll(boundary);
+        try w.writeAll("\"");
+        try w.writeAll(opts.eol());
+    }
+
+    const BoundaryParamRange = struct {
+        start: usize,
+        end: usize,
+        value: []const u8,
+    };
+
+    fn findBoundaryParamRange(raw_value: []const u8) ?BoundaryParamRange {
+        var i: usize = 0;
+        var in_quotes = false;
+
+        while (i < raw_value.len) {
+            if (in_quotes) {
+                if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
+                    i += 2;
+                    continue;
+                }
+                if (raw_value[i] == '"') {
+                    in_quotes = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            if (raw_value[i] == '"') {
+                in_quotes = true;
+                i += 1;
+                continue;
+            }
+
+            if (raw_value[i] != ';') {
+                i += 1;
+                continue;
+            }
+
+            // Advance past ';' and whitespace
+            i += 1;
+            while (i < raw_value.len and isParamWs(raw_value[i])) {
+                i += 1;
+            }
+
+            const param_start = i;
+            while (i < raw_value.len and raw_value[i] != '=' and raw_value[i] != ';' and !isParamWs(raw_value[i])) {
+                i += 1;
+            }
+            const name_end = i;
+            const param_name = raw_value[param_start..name_end];
+
+            while (i < raw_value.len and isParamWs(raw_value[i])) {
+                i += 1;
+            }
+            if (i >= raw_value.len or raw_value[i] != '=') {
+                continue;
+            }
+            i += 1; // skip '='
+            while (i < raw_value.len and isParamWs(raw_value[i])) {
+                i += 1;
+            }
+
+            var val_start = i;
+            var val_end = i;
+            if (i < raw_value.len and raw_value[i] == '"') {
+                i += 1; // skip opening '"'
+                val_start = i;
+                while (i < raw_value.len and raw_value[i] != '"') {
+                    if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                val_end = i;
+                if (i < raw_value.len and raw_value[i] == '"') {
+                    i += 1; // skip closing '"'
+                }
+            } else {
+                val_start = i;
+                while (i < raw_value.len and raw_value[i] != ';' and !isParamWs(raw_value[i])) {
+                    i += 1;
+                }
+                val_end = i;
+            }
+            const param_end = i;
+
+            if (std.ascii.eqlIgnoreCase(param_name, "boundary")) {
+                return .{
+                    .start = param_start,
+                    .end = param_end,
+                    .value = raw_value[val_start..val_end],
+                };
+            }
+        }
+        return null;
+    }
+
+    fn isParamWs(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
     }
 
     fn useFastPathWholePart(part: *const doclib.Part, opts: Options, is_root: bool) bool {
@@ -119,6 +404,91 @@ pub const Serializer = struct {
 
         const mime_ok = !opts.ensure_mime_version or part.findHeader("MIME-Version", 0) != null;
         return use_fast and mime_ok;
+    }
+};
+
+const NullSink = struct {
+    fn writeCb(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_types.PantoStatus {
+        return .ok;
+    }
+
+    fn pantoWriter(self: *@This()) abi_types.PantoWriter {
+        return .{
+            .struct_size = @sizeOf(abi_types.PantoWriter),
+            .ctx = self,
+            .write = &writeCb,
+        };
+    }
+};
+
+const ContainsScanner = struct {
+    needle: []const u8,
+    tail: [72]u8 = @splat(0),
+    tail_len: usize = 0,
+    found: bool = false,
+
+    fn resetTail(self: *@This()) void {
+        self.tail_len = 0;
+    }
+
+    fn feed(self: *@This(), chunk: []const u8) void {
+        if (self.found or chunk.len == 0 or self.needle.len == 0) {
+            return;
+        }
+
+        if (std.mem.indexOf(u8, chunk, self.needle) != null) {
+            self.found = true;
+            return;
+        }
+
+        const keep = self.needle.len - 1;
+        if (keep == 0) {
+            return;
+        }
+
+        if (self.tail_len > 0) {
+            var window: [144]u8 = undefined;
+            const prefix_len = @min(chunk.len, keep);
+            @memcpy(window[0..self.tail_len], self.tail[0..self.tail_len]);
+            @memcpy(window[self.tail_len..][0..prefix_len], chunk[0..prefix_len]);
+            if (std.mem.indexOf(u8, window[0 .. self.tail_len + prefix_len], self.needle) != null) {
+                self.found = true;
+                return;
+            }
+        }
+
+        if (chunk.len >= keep) {
+            @memcpy(self.tail[0..keep], chunk[chunk.len - keep ..]);
+            self.tail_len = keep;
+        } else {
+            const total = self.tail_len + chunk.len;
+            if (total <= keep) {
+                @memcpy(self.tail[self.tail_len..][0..chunk.len], chunk);
+                self.tail_len = total;
+            } else {
+                const drop = total - keep;
+                const remaining = self.tail_len - drop;
+                std.mem.copyForwards(u8, self.tail[0..remaining], self.tail[drop..self.tail_len]);
+                @memcpy(self.tail[remaining..][0..chunk.len], chunk);
+                self.tail_len = keep;
+            }
+        }
+    }
+
+    fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (len > 0) {
+            self.feed(data.?[0..len]);
+        }
+        return .ok;
+    }
+
+    fn pantoWriter(self: *@This()) abi_types.PantoWriter {
+        return .{
+            .struct_size = @sizeOf(abi_types.PantoWriter),
+            .ctx = self,
+            .write = &writeCb,
+        };
     }
 };
 
@@ -240,4 +610,80 @@ test "Serializer lossless span fast paths vs canonicalize" {
     var w_canon = try writerlib.Writer.init(sink_canon.pantoWriter());
     try Serializer.writeDoc(doc, .{ .canonicalize = true }, &w_canon);
     try std.testing.expectEqualStrings("x-custom: verbatim\r\nX-Added: 1\r\n\r\nRAW_BODY", sink_canon.written());
+}
+
+test "Serializer writes multipart with explicit boundary, preamble, epilogue, and nested children" {
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+
+    try doc.root.addHeader("Content-Type", "multipart/related; type=\"text/html\"");
+    try doc.root.setBoundary("b123");
+    try doc.root.setPreamble("Preamble text");
+    try doc.root.setEpilogue("Epilogue text\r\n");
+
+    const p1 = try doc.createPart(.leaf);
+    try p1.addHeader("Content-Type", "text/html");
+    try p1.setBodyRaw("<p>hi</p>", .cte_7bit);
+    try doc.root.insertChild(0, p1);
+
+    const p2 = try doc.createPart(.leaf);
+    try p2.addHeader("Content-Type", "application/octet-stream");
+    try p2.setBodyDecoded("abc", .cte_base64);
+    try doc.root.insertChild(1, p2);
+
+    var sink = TestSink{};
+    var w = try writerlib.Writer.init(sink.pantoWriter());
+    try Serializer.writeDoc(doc, .{ .ensure_mime_version = true }, &w);
+    try std.testing.expectEqualStrings(
+        "Content-Type: multipart/related; type=\"text/html\"; boundary=\"b123\"\r\n" ++
+            "MIME-Version: 1.0\r\n" ++
+            "\r\n" ++
+            "Preamble text\r\n" ++
+            "--b123\r\n" ++
+            "Content-Type: text/html\r\n" ++
+            "Content-Transfer-Encoding: 7bit\r\n" ++
+            "\r\n" ++
+            "<p>hi</p>\r\n" ++
+            "--b123\r\n" ++
+            "Content-Type: application/octet-stream\r\n" ++
+            "Content-Transfer-Encoding: base64\r\n" ++
+            "\r\n" ++
+            "YWJj\r\n" ++
+            "--b123--\r\n" ++
+            "Epilogue text\r\n",
+        sink.written(),
+    );
+}
+
+test "Serializer detects boundary collision, auto-regenerates when enabled, and validates pre-flight" {
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+
+    try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"collide\"");
+    try doc.root.setBoundary("collide");
+
+    const child = try doc.createPart(.leaf);
+    try child.setBodyRaw("contains --collide inside body", .cte_7bit);
+    try doc.root.insertChild(0, child);
+
+    // Without regenerate_colliding_boundary -> fails pre-flight with 0 bytes written
+    var sink_fail = TestSink{};
+    var w_fail = try writerlib.Writer.init(sink_fail.pantoWriter());
+    try std.testing.expectError(Error.BoundaryCollision, Serializer.writeDoc(doc, .{}, &w_fail));
+    try std.testing.expectEqual(@as(usize, 0), sink_fail.len);
+
+    // With regenerate_colliding_boundary -> picks fresh boundary and updates Content-Type on the fly
+    var sink_regen = TestSink{};
+    var w_regen = try writerlib.Writer.init(sink_regen.pantoWriter());
+    try Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &w_regen);
+    try std.testing.expect(std.mem.indexOf(u8, sink_regen.written(), "boundary=\"----=_Part_00000001\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink_regen.written(), "boundary=\"collide\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sink_regen.written(), "----=_Part_00000001--") != null);
+
+    // Illegal composite CTE (base64 on multipart) fails pre-flight with 0 bytes written
+    try doc.root.setHeader("Content-Transfer-Encoding", "base64");
+    var sink_cte = TestSink{};
+    var w_cte = try writerlib.Writer.init(sink_cte.pantoWriter());
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &w_cte));
+    try std.testing.expectEqual(@as(usize, 0), sink_cte.len);
 }

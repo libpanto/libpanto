@@ -5,6 +5,7 @@ const types = @import("abi_types.zig");
 const alloclib = @import("allocator.zig");
 const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
+const serializerlib = @import("serializer.zig");
 const writerlib = @import("writer.zig");
 
 pub const PantoStatus = types.PantoStatus;
@@ -64,6 +65,15 @@ export fn panto_status_string(code: PantoStatus) [*:0]const u8 {
         .err_encoding_violation => "Content-Transfer-Encoding violation",
         .err_io => "I/O callback error",
         _ => "unknown status",
+    };
+}
+
+export fn panto_write_options_init(opts: ?*PantoWriteOptions) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoWriteOptions),
+        .flags = PantoWriteFlags.lossless,
+        .line_ending = .preserve,
     };
 }
 
@@ -851,6 +861,183 @@ export fn panto_part_set_body_raw(
     return .ok;
 }
 
+// ========================================================================= //
+//  Serialization                                                            //
+// ========================================================================= //
+
+export fn panto_doc_write(
+    doc: ?*const PantoDoc,
+    opts: ?*const PantoWriteOptions,
+    writer: PantoWriter,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+    const write_opts = parseWriteOptions(opts) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid write options struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid write options"),
+    };
+    var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
+    };
+
+    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w) catch |e| {
+        return mapSerializerError(err, e, &w);
+    };
+    return .ok;
+}
+
+export fn panto_doc_write_to_bytes(
+    doc: ?*const PantoDoc,
+    opts: ?*const PantoWriteOptions,
+    allocator: ?*const PantoAllocator,
+    out_bytes: ?*PantoBytes,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_bytes orelse {
+        return setError(err, .err_invalid_arg, "out_bytes is null");
+    };
+    out.* = .{ .ptr = null, .len = 0 };
+
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+    const write_opts = parseWriteOptions(opts) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid write options struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid write options"),
+    };
+
+    var backing = alloclib.BackingAllocator.init(allocator) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid allocator struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "allocator missing alloc/free callback"),
+    };
+    const scratch_alloc = backing.allocator();
+
+    const CollectCtx = struct {
+        alloc: std.mem.Allocator,
+        list: std.ArrayList(u8) = .empty,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (len == 0) {
+                return .ok;
+            }
+            self.list.appendSlice(self.alloc, data.?[0..len]) catch {
+                return .err_oom;
+            };
+            return .ok;
+        }
+    };
+
+    var collect: CollectCtx = .{ .alloc = scratch_alloc };
+    defer collect.list.deinit(scratch_alloc);
+
+    var w = writerlib.Writer.init(.{
+        .struct_size = @sizeOf(PantoWriter),
+        .ctx = &collect,
+        .write = &CollectCtx.writeCb,
+    }) catch unreachable;
+
+    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w) catch |e| {
+        return mapSerializerError(err, e, &w);
+    };
+
+    if (collect.list.items.len == 0) {
+        return .ok;
+    }
+
+    if (backing.custom_allocator) |custom| {
+        const raw_ptr = custom.alloc.?(custom.ctx, collect.list.items.len) orelse {
+            return setError(err, .err_oom, "out of memory");
+        };
+        const dst: [*]u8 = @ptrCast(raw_ptr);
+        @memcpy(dst[0..collect.list.items.len], collect.list.items);
+        out.* = .{ .ptr = dst, .len = collect.list.items.len };
+    } else {
+        const owned = collect.list.toOwnedSlice(scratch_alloc) catch {
+            return setError(err, .err_oom, "out of memory");
+        };
+        out.* = .{ .ptr = owned.ptr, .len = owned.len };
+    }
+
+    return .ok;
+}
+
+export fn panto_part_write(
+    part: ?*const PantoPart,
+    opts: ?*const PantoWriteOptions,
+    writer: PantoWriter,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const write_opts = parseWriteOptions(opts) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid write options struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid write options"),
+    };
+    var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
+    };
+
+    const p = doclib.Part.fromOpaqueConst(p_raw);
+    serializerlib.Serializer.writePart(p, write_opts, p.parent == null, &w) catch |e| {
+        return mapSerializerError(err, e, &w);
+    };
+    return .ok;
+}
+
+fn parseWriteOptions(opts: ?*const PantoWriteOptions) error{ AbiMismatch, InvalidArgument }!serializerlib.Options {
+    const o = opts orelse return .{};
+    if (o.struct_size != @sizeOf(PantoWriteOptions)) {
+        return error.AbiMismatch;
+    }
+
+    const known_flags: u32 = PantoWriteFlags.canonicalize |
+        PantoWriteFlags.ensure_mime_version |
+        PantoWriteFlags.regenerate_colliding_boundary;
+    if ((o.flags & ~known_flags) != 0) {
+        return error.InvalidArgument;
+    }
+
+    switch (o.line_ending) {
+        .preserve, .crlf, .lf => {},
+        _ => return error.InvalidArgument,
+    }
+
+    return .{
+        .canonicalize = (o.flags & PantoWriteFlags.canonicalize) != 0,
+        .ensure_mime_version = (o.flags & PantoWriteFlags.ensure_mime_version) != 0,
+        .regenerate_colliding_boundary = (o.flags & PantoWriteFlags.regenerate_colliding_boundary) != 0,
+        .line_ending = o.line_ending,
+    };
+}
+
+fn mapSerializerError(err: ?*PantoError, e: serializerlib.Error, w: *const writerlib.Writer) PantoStatus {
+    return switch (e) {
+        error.WriteFailed => setError(err, w.last_status, "write callback failed"),
+        error.BoundaryCollision => setError(err, .err_boundary_collision, "multipart boundary collision"),
+        error.EncodingViolation => setError(err, .err_encoding_violation, "Content-Transfer-Encoding violation"),
+        error.UnsupportedEncoding => setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding"),
+        error.InvalidSyntax => setError(err, .err_syntax, "MIME syntax error"),
+        error.InvalidState => setError(err, .err_invalid_state, "invalid entity or tree state"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid argument"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+    };
+}
+
 fn prepareError(err: ?*PantoError) bool {
     if (err) |e| {
         if (e.struct_size != @sizeOf(PantoError)) {
@@ -1405,6 +1592,81 @@ test "panto_part multipart metadata and leaf body C ABI operations" {
     try std.testing.expectEqualStrings("foobar", custom_out.ptr.?[0..custom_out.len]);
     panto_bytes_free(&custom, custom_out);
     try std.testing.expectEqual(mock.allocs, mock.frees);
+}
+
+test "C ABI serialization: panto_doc_write, panto_doc_write_to_bytes, panto_part_write" {
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    var opts: PantoWriteOptions = undefined;
+    panto_write_options_init(null); // null-safe no-op
+    panto_write_options_init(&opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoWriteOptions)), opts.struct_size);
+    try std.testing.expectEqual(PantoWriteFlags.lossless, opts.flags);
+    try std.testing.expectEqual(PantoLineEnding.preserve, opts.line_ending);
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_new(null, .multipart, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const root = panto_doc_root(doc).?;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_add(root, PantoSlice.fromSlice("Subject"), PantoSlice.fromSlice("Hello"), &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_boundary(root, PantoSlice.fromSlice("b1"), &err));
+
+    var child: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &child, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_add(child, PantoSlice.fromSlice("Content-Type"), PantoSlice.fromSlice("text/plain"), &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_body_raw(child, PantoSlice.fromSlice("body --b1 collide"), .cte_7bit, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_insert_child(root, 0, child, &err));
+
+    // Boundary collision fails pre-flight
+    var out_fail: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.err_boundary_collision, panto_doc_write_to_bytes(doc, &opts, null, &out_fail, &err));
+    try std.testing.expect(out_fail.ptr == null);
+    try std.testing.expectEqual(@as(usize, 0), out_fail.len);
+
+    // Enabling regenerate + ensure_mime_version succeeds via panto_doc_write_to_bytes
+    opts.flags = PantoWriteFlags.regenerate_colliding_boundary | PantoWriteFlags.ensure_mime_version;
+    var out_ok: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_write_to_bytes(doc, &opts, null, &out_ok, &err));
+    defer panto_bytes_free(null, out_ok);
+    const wire = out_ok.ptr.?[0..out_ok.len];
+    try std.testing.expect(std.mem.indexOf(u8, wire, "MIME-Version: 1.0\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Type: multipart/mixed; boundary=\"----=_Part_00000001\"\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "--" ++ "----=_Part_00000001--\r\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "----=_Part_00000001--") != null);
+
+    // panto_part_write serializes child subtree without injecting MIME-Version
+    const BufSink = struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+    };
+    var sink: BufSink = .{};
+    const w: PantoWriter = .{
+        .struct_size = @sizeOf(PantoWriter),
+        .ctx = &sink,
+        .write = &BufSink.writeCb,
+    };
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_write(child, &opts, w, &err));
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n\r\nbody --b1 collide",
+        sink.buf[0..sink.len],
+    );
+
+    // Bad opts.struct_size -> err_abi_mismatch; unknown flag -> err_invalid_arg
+    var bad_opts = opts;
+    bad_opts.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_doc_write(doc, &bad_opts, w, &err));
+    bad_opts.struct_size = @sizeOf(PantoWriteOptions);
+    bad_opts.flags = 1 << 30;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_doc_write(doc, &bad_opts, w, &err));
 }
 
 test {
