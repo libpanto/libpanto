@@ -119,7 +119,7 @@ pub const Serializer = struct {
                 if (part.kind == .multipart and !saw_content_type and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
                     saw_content_type = true;
                     try writeContentTypeWithBoundary(h, resolved_boundary, opts, part.doc.source, w);
-                } else if (!opts.canonicalize and !h.is_dirty and h.span.valid) {
+                } else if (!opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
                     try w.writeAll(part.doc.source[h.span.offset..][0..h.span.len]);
                 } else {
                     try w.writeAll(h.name);
@@ -265,7 +265,7 @@ pub const Serializer = struct {
     ) Error!void {
         const existing = findBoundaryParamRange(h.raw_value);
         if (existing) |range| {
-            if (std.mem.eql(u8, range.value, boundary) and !opts.canonicalize and !h.is_dirty and h.span.valid) {
+            if (std.mem.eql(u8, range.value, boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
                 return w.writeAll(source[h.span.offset..][0..h.span.len]);
             }
             try w.writeAll(h.name);
@@ -279,10 +279,15 @@ pub const Serializer = struct {
             return;
         }
 
+        const trimmed = std.mem.trimEnd(u8, h.raw_value, " \t\r\n");
         try w.writeAll(h.name);
         try w.writeAll(": ");
-        try w.writeAll(h.raw_value);
-        try w.writeAll("; boundary=\"");
+        try w.writeAll(trimmed);
+        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == ';') {
+            try w.writeAll(" boundary=\"");
+        } else {
+            try w.writeAll("; boundary=\"");
+        }
         try w.writeAll(boundary);
         try w.writeAll("\"");
         try w.writeAll(opts.eol());
@@ -387,7 +392,7 @@ pub const Serializer = struct {
     }
 
     fn useFastPathWholePart(part: *const doclib.Part, opts: Options, is_root: bool) bool {
-        const use_fast = !part.dirty and !opts.canonicalize and part.raw_span.valid;
+        const use_fast = !part.dirty and !opts.canonicalize and opts.line_ending == .preserve and part.raw_span.valid;
         if (!is_root) {
             return use_fast;
         }
@@ -397,7 +402,7 @@ pub const Serializer = struct {
     }
 
     fn useFastPathHeaders(part: *const doclib.Part, opts: Options, is_root: bool) bool {
-        const use_fast = !opts.canonicalize and !part.headers_dirty and part.header_span.valid;
+        const use_fast = !opts.canonicalize and opts.line_ending == .preserve and !part.headers_dirty and part.header_span.valid;
         if (!is_root) {
             return use_fast;
         }
@@ -686,4 +691,114 @@ test "Serializer detects boundary collision, auto-regenerates when enabled, and 
     var w_cte = try writerlib.Writer.init(sink_cte.pantoWriter());
     try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &w_cte));
     try std.testing.expectEqual(@as(usize, 0), sink_cte.len);
+}
+
+test "Serializer auto-generates distinct boundaries for nested multiparts" {
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+
+    const inner = try doc.createPart(.multipart);
+    try inner.addHeader("Content-Type", "multipart/alternative");
+
+    const plain = try doc.createPart(.leaf);
+    try plain.addHeader("Content-Type", "text/plain");
+    try plain.setBodyRaw("hello", .cte_7bit);
+    try inner.insertChild(0, plain);
+
+    try doc.root.insertChild(0, inner);
+
+    var sink = TestSink{};
+    var w = try writerlib.Writer.init(sink.pantoWriter());
+    try Serializer.writeDoc(doc, .{}, &w);
+
+    const out = sink.written();
+    // Inner picks 00000001; outer detects it in inner's output and bumps to 00000002
+    try std.testing.expect(std.mem.indexOf(u8, out, "Content-Type: multipart/mixed; boundary=\"----=_Part_00000002\"\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Content-Type: multipart/alternative; boundary=\"----=_Part_00000001\"\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "------=_Part_00000001--\r\n------=_Part_00000002--") != null);
+}
+
+test "Serializer detects cross-chunk and preamble boundary collisions" {
+    // 1. ContainsScanner sliding tail across small chunk boundaries
+    var scanner = ContainsScanner{ .needle = "--abcdef" };
+    scanner.feed("prefix -");
+    try std.testing.expect(!scanner.found);
+    scanner.feed("-abc");
+    try std.testing.expect(!scanner.found);
+    scanner.feed("def suffix");
+    try std.testing.expect(scanner.found);
+
+    // 2. Preamble collision fails pre-flight with 0 bytes written
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+    try doc.root.setBoundary("prehit");
+    try doc.root.setPreamble("oops --prehit in preamble");
+
+    var sink = TestSink{};
+    var w = try writerlib.Writer.init(sink.pantoWriter());
+    try std.testing.expectError(Error.BoundaryCollision, Serializer.writeDoc(doc, .{}, &w));
+    try std.testing.expectEqual(@as(usize, 0), sink.len);
+}
+
+test "Serializer Content-Type boundary parameter edge cases" {
+    // Unquoted, uppercase, quoted-fake, and trailing semicolon
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+
+    try doc.root.addHeader("Content-Type", "multipart/related; type=\"a; boundary=fake\"; BOUNDARY=old_unquoted; charset=utf-8");
+    try doc.root.setBoundary("new_b");
+
+    var sink1 = TestSink{};
+    var w1 = try writerlib.Writer.init(sink1.pantoWriter());
+    try Serializer.writeDoc(doc, .{}, &w1);
+    try std.testing.expectEqualStrings(
+        "Content-Type: multipart/related; type=\"a; boundary=fake\"; boundary=\"new_b\"; charset=utf-8\r\n" ++
+            "\r\n" ++
+            "--new_b--",
+        sink1.written(),
+    );
+
+    // Trailing semicolon does not produce double ';;'
+    try doc.root.setHeader("Content-Type", "multipart/mixed; ");
+    var sink2 = TestSink{};
+    var w2 = try writerlib.Writer.init(sink2.pantoWriter());
+    try Serializer.writeDoc(doc, .{}, &w2);
+    try std.testing.expectEqualStrings(
+        "Content-Type: multipart/mixed; boundary=\"new_b\"\r\n" ++
+            "\r\n" ++
+            "--new_b--",
+        sink2.written(),
+    );
+}
+
+test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_ending over cached spans" {
+    // 1. Leaf decoded 8-bit bytes with 7bit CTE fails pre-flight with 0 bytes written
+    const doc1 = try doclib.Document.create(null, .leaf);
+    defer doc1.destroy();
+    try doc1.root.addHeader("Subject", "Bad7Bit");
+    doc1.root.body = .{ .decoded = "hello \x80 world" };
+
+    var sink1 = TestSink{};
+    var w1 = try writerlib.Writer.init(sink1.pantoWriter());
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc1, .{}, &w1));
+    try std.testing.expectEqual(@as(usize, 0), sink1.len);
+
+    // 2. Explicit line_ending = .lf overrides cached CRLF spans
+    const doc2 = try doclib.Document.create(null, .leaf);
+    defer doc2.destroy();
+    const raw_source = "Subject: Hi\r\n\r\n";
+    doc2.source = raw_source;
+    try doc2.root.addHeader("Subject", "Hi");
+    doc2.root.headers.items[0].span = .{ .offset = 0, .len = 13, .valid = true };
+    doc2.root.headers.items[0].is_dirty = false;
+    doc2.root.raw_span = .{ .offset = 0, .len = raw_source.len, .valid = true };
+    doc2.root.header_span = .{ .offset = 0, .len = 13, .valid = true };
+    doc2.root.dirty = false;
+    doc2.root.headers_dirty = false;
+    doc2.root.body_dirty = false;
+
+    var sink2 = TestSink{};
+    var w2 = try writerlib.Writer.init(sink2.pantoWriter());
+    try Serializer.writeDoc(doc2, .{ .line_ending = .lf }, &w2);
+    try std.testing.expectEqualStrings("Subject: Hi\n\n", sink2.written());
 }

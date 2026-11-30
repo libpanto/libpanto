@@ -993,7 +993,7 @@ export fn panto_part_write(
     };
 
     const p = doclib.Part.fromOpaqueConst(p_raw);
-    serializerlib.Serializer.writePart(p, write_opts, p.parent == null, &w) catch |e| {
+    serializerlib.Serializer.writePart(p, write_opts, p == p.doc.root, &w) catch |e| {
         return mapSerializerError(err, e, &w);
     };
     return .ok;
@@ -1667,6 +1667,68 @@ test "C ABI serialization: panto_doc_write, panto_doc_write_to_bytes, panto_part
     bad_opts.struct_size = @sizeOf(PantoWriteOptions);
     bad_opts.flags = 1 << 30;
     try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_doc_write(doc, &bad_opts, w, &err));
+
+    // Detached part with ensure_mime_version does NOT inject MIME-Version (only true doc root does)
+    var detached: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &detached, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_body_raw(detached, PantoSlice.fromSlice("detached"), .cte_7bit, &err));
+    var detached_sink: BufSink = .{};
+    const detached_w: PantoWriter = .{
+        .struct_size = @sizeOf(PantoWriter),
+        .ctx = &detached_sink,
+        .write = &BufSink.writeCb,
+    };
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_write(detached, &opts, detached_w, &err));
+    try std.testing.expectEqualStrings(
+        "Content-Transfer-Encoding: 7bit\r\n\r\ndetached",
+        detached_sink.buf[0..detached_sink.len],
+    );
+
+    // panto_doc_write_to_bytes with a custom panto_allocator_t balances allocs == frees
+    const CustomAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+
+        const Meta = struct {
+            total: usize,
+        };
+
+        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const total = @sizeOf(Meta) + size;
+            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch {
+                return null;
+            };
+            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
+            meta.total = total;
+            self.allocs += 1;
+            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const p: [*]u8 = @ptrCast(ptr orelse return);
+            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
+            const meta: *const Meta = @ptrCast(base);
+            self.backing.free(base[0..meta.total]);
+            self.frees += 1;
+        }
+    };
+
+    var mock: CustomAlloc = .{ .backing = std.testing.allocator };
+    const custom: PantoAllocator = .{
+        .struct_size = @sizeOf(PantoAllocator),
+        .ctx = &mock,
+        .alloc = &CustomAlloc.allocCb,
+        .realloc = null,
+        .free = &CustomAlloc.freeCb,
+    };
+    var custom_out: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_write_to_bytes(doc, &opts, &custom, &custom_out, &err));
+    try std.testing.expectEqualStrings(wire, custom_out.ptr.?[0..custom_out.len]);
+    panto_bytes_free(&custom, custom_out);
+    try std.testing.expectEqual(mock.allocs, mock.frees);
 }
 
 test {
