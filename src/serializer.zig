@@ -31,23 +31,82 @@ pub const Options = struct {
     }
 };
 
+const BoundaryValue = struct {
+    buf: [70]u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const BoundaryValue) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+const InlineBoundaryEntry = struct {
+    part: *const doclib.Part,
+    val: BoundaryValue,
+};
+
+/// Const-safe, per-serialization map of resolved multipart boundaries.
+/// Uses a 32-entry stack buffer for typical emails (zero heap allocations)
+/// and spills to an O(1) hash map when a document has >32 multipart entities.
+const BoundaryMap = struct {
+    inline_buf: [32]InlineBoundaryEntry = undefined,
+    inline_len: usize = 0,
+    heap: std.AutoHashMapUnmanaged(*const doclib.Part, BoundaryValue) = .empty,
+    next_counter: u32 = 1,
+
+    fn deinit(self: *BoundaryMap) void {
+        self.heap.deinit(std.heap.smp_allocator);
+    }
+
+    fn get(self: *const BoundaryMap, part: *const doclib.Part) ?[]const u8 {
+        for (self.inline_buf[0..self.inline_len]) |*entry| {
+            if (entry.part == part) {
+                return entry.val.slice();
+            }
+        }
+        if (self.heap.getPtr(part)) |val_ptr| {
+            return val_ptr.slice();
+        }
+        return null;
+    }
+
+    fn put(self: *BoundaryMap, part: *const doclib.Part, boundary: []const u8) Error!void {
+        var val = BoundaryValue{ .len = boundary.len };
+        @memcpy(val.buf[0..boundary.len], boundary);
+
+        if (self.inline_len < self.inline_buf.len) {
+            self.inline_buf[self.inline_len] = .{
+                .part = part,
+                .val = val,
+            };
+            self.inline_len += 1;
+        } else {
+            try self.heap.put(std.heap.smp_allocator, part, val);
+        }
+    }
+};
+
 pub const Serializer = struct {
     pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *writerlib.Writer) Error!void {
-        try validatePart(doc.root, opts, true);
-        return writePartInner(doc.root, opts, true, w);
+        var bmap = BoundaryMap{};
+        defer bmap.deinit();
+        try validatePart(doc.root, opts, true, &bmap);
+        return writePartInner(doc.root, opts, true, &bmap, w);
     }
 
     pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
-        try validatePart(part, opts, is_root);
-        return writePartInner(part, opts, is_root, w);
+        var bmap = BoundaryMap{};
+        defer bmap.deinit();
+        try validatePart(part, opts, is_root, &bmap);
+        return writePartInner(part, opts, is_root, &bmap, w);
     }
 
-    fn validatePart(part: *const doclib.Part, opts: Options, is_root: bool) Error!void {
+    fn validatePart(part: *const doclib.Part, opts: Options, is_root: bool, bmap: *BoundaryMap) Error!void {
         if (part.destroyed) {
             return Error.InvalidState;
         }
 
-        // RFC 2045 6.4: composite types (multipart/*, message/*) cannot use base64 or quoted-printable.
+        // RFC 2045 Section 6.4: composite types (multipart/*, message/*) cannot use base64 or quoted-printable.
         if (part.kind == .multipart or part.kind == .message) {
             const cte = part.cte();
             if (cte == .cte_base64 or cte == .cte_quoted_printable) {
@@ -78,21 +137,30 @@ pub const Serializer = struct {
                     return Error.InvalidArgument;
                 }
                 if (part.children.items.len == 1) {
-                    try validatePart(part.children.items[0], opts, false);
+                    try validatePart(part.children.items[0], opts, false, bmap);
                 }
             },
             .multipart => {
+                // Post-order: resolve and cache all descendant boundaries first so
+                // collision scanning at this level is strictly linear O(subtree) instead of O(2^D).
                 for (part.children.items) |child| {
-                    try validatePart(child, opts, false);
+                    try validatePart(child, opts, false, bmap);
                 }
                 var boundary_buf: [70]u8 = undefined;
-                _ = try resolveBoundary(part, opts, &boundary_buf);
+                const resolved = try resolveBoundary(part, opts, bmap, &boundary_buf);
+                try bmap.put(part, resolved);
             },
             _ => return Error.InvalidState,
         }
     }
 
-    fn writePartInner(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
+    fn writePartInner(
+        part: *const doclib.Part,
+        opts: Options,
+        is_root: bool,
+        bmap: ?*const BoundaryMap,
+        w: *writerlib.Writer,
+    ) Error!void {
         if (part.destroyed) {
             return Error.InvalidState;
         }
@@ -101,10 +169,13 @@ pub const Serializer = struct {
             return w.writeAll(part.doc.source[part.raw_span.offset..][0..part.raw_span.len]);
         }
 
-        var boundary_buf: [70]u8 = undefined;
         var resolved_boundary: []const u8 = "";
         if (part.kind == .multipart) {
-            resolved_boundary = try resolveBoundary(part, opts, &boundary_buf);
+            if (bmap) |m| {
+                resolved_boundary = m.get(part) orelse part.boundary;
+            } else {
+                resolved_boundary = part.boundary;
+            }
         }
 
         // Write headers
@@ -164,13 +235,13 @@ pub const Serializer = struct {
                 }
 
                 if (part.children.items.len == 1) {
-                    return try writePartInner(part.children.items[0], opts, false, w);
+                    return try writePartInner(part.children.items[0], opts, false, bmap, w);
                 }
                 return Error.InvalidArgument;
             },
             .multipart => {
                 const eol = opts.eol();
-                // RFC 2046 §5.1.1: multipart-body := [preamble CRLF] dash-boundary ...
+                // RFC 2046 Section 5.1.1: multipart-body := [preamble CRLF] dash-boundary ...
                 // The EOL preceding the first delimiter belongs to the delimiter, not preamble.
                 if (part.preamble.len > 0) {
                     try w.writeAll(part.preamble);
@@ -181,7 +252,7 @@ pub const Serializer = struct {
                     try w.writeAll("--");
                     try w.writeAll(resolved_boundary);
                     try w.writeAll(eol);
-                    try writePartInner(child, opts, false, w);
+                    try writePartInner(child, opts, false, bmap, w);
                     try w.writeAll(eol);
                 }
 
@@ -198,9 +269,9 @@ pub const Serializer = struct {
         }
     }
 
-    fn resolveBoundary(part: *const doclib.Part, opts: Options, buf: *[70]u8) Error![]const u8 {
+    fn resolveBoundary(part: *const doclib.Part, opts: Options, bmap: *BoundaryMap, buf: *[70]u8) Error![]const u8 {
         if (part.boundary.len > 0) {
-            const collides = try boundaryCollides(part, opts, part.boundary);
+            const collides = try boundaryCollidesWithMap(part, opts, bmap, part.boundary);
             if (!collides) {
                 return part.boundary;
             }
@@ -209,10 +280,15 @@ pub const Serializer = struct {
             }
         }
 
-        var counter: u32 = 1;
-        while (counter < 100_000) : (counter += 1) {
+        var attempts: u32 = 0;
+        while (attempts < 100_000) : (attempts += 1) {
+            const counter = bmap.next_counter;
+            bmap.next_counter +%= 1;
+            if (bmap.next_counter == 0) {
+                bmap.next_counter = 1;
+            }
             const candidate = std.fmt.bufPrint(buf, "----=_Part_{x:0>8}", .{counter}) catch return Error.InvalidState;
-            if (!(try boundaryCollides(part, opts, candidate))) {
+            if (!(try boundaryCollidesWithMap(part, opts, bmap, candidate))) {
                 return candidate;
             }
         }
@@ -220,6 +296,15 @@ pub const Serializer = struct {
     }
 
     pub fn boundaryCollides(part: *const doclib.Part, opts: Options, boundary: []const u8) Error!bool {
+        return boundaryCollidesWithMap(part, opts, null, boundary);
+    }
+
+    fn boundaryCollidesWithMap(
+        part: *const doclib.Part,
+        opts: Options,
+        bmap: ?*const BoundaryMap,
+        boundary: []const u8,
+    ) Error!bool {
         if (boundary.len == 0 or boundary.len > 70) {
             return Error.InvalidSyntax;
         }
@@ -241,7 +326,7 @@ pub const Serializer = struct {
         for (part.children.items) |child| {
             scanner.resetTail();
             var w = writerlib.Writer.init(scanner.pantoWriter()) catch return Error.InvalidState;
-            try writePartInner(child, opts, false, &w);
+            try writePartInner(child, opts, false, bmap, &w);
             if (scanner.found) {
                 return true;
             }
@@ -703,4 +788,47 @@ test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_
     var w2 = try writerlib.Writer.init(sink2.pantoWriter());
     try Serializer.writeDoc(doc2, .{ .line_ending = .lf }, &w2);
     try std.testing.expectEqualStrings("Subject: Hi\n\n", sink2.written());
+}
+
+test "Serializer handles deep nested multiparts (depth=64) without exponential or factorial blowup" {
+    const Helper = struct {
+        fn buildNested(depth: usize, explicit_boundaries: bool) !*doclib.Document {
+            const doc = try doclib.Document.create(null, .multipart);
+            errdefer doc.destroy();
+
+            var cur = doc.root;
+            var d: usize = 0;
+            while (d < depth) : (d += 1) {
+                if (explicit_boundaries) {
+                    var bbuf: [32]u8 = undefined;
+                    const b = std.fmt.bufPrint(&bbuf, "b_{d:0>3}", .{d}) catch unreachable;
+                    try cur.setBoundary(b);
+                }
+
+                if (d + 1 < depth) {
+                    const next_mp = try doc.createPart(.multipart);
+                    try cur.insertChild(0, next_mp);
+                    cur = next_mp;
+                } else {
+                    const leaf = try doc.createPart(.leaf);
+                    try leaf.setBodyRaw("hello world", .cte_7bit);
+                    try cur.insertChild(0, leaf);
+                }
+            }
+            return doc;
+        }
+    };
+
+    // Depth 64 exercises both the 32-entry inline BoundaryMap and heap hash-map spillover.
+    const doc_exp = try Helper.buildNested(64, true);
+    defer doc_exp.destroy();
+    var sink_exp = NullSink{};
+    var w_exp = try writerlib.Writer.init(sink_exp.pantoWriter());
+    try Serializer.writeDoc(doc_exp, .{ .canonicalize = true }, &w_exp);
+
+    const doc_auto = try Helper.buildNested(64, false);
+    defer doc_auto.destroy();
+    var sink_auto = NullSink{};
+    var w_auto = try writerlib.Writer.init(sink_auto.pantoWriter());
+    try Serializer.writeDoc(doc_auto, .{}, &w_auto);
 }
