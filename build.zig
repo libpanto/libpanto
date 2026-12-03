@@ -35,6 +35,20 @@ pub fn build(b: *std.Build) void {
         \\
     , .{ version.major, version.minor, version.patch, zon.version }));
 
+    const pc_file = wf.add("libpanto.pc", b.fmt(
+        \\prefix=${{pcfiledir}}/../..
+        \\exec_prefix=${{prefix}}
+        \\libdir=${{exec_prefix}}/lib
+        \\includedir=${{prefix}}/include
+        \\
+        \\Name: libpanto
+        \\Description: Standalone, zero-dependency, lossless RFC-compliant MIME parsing and editing library
+        \\Version: {s}
+        \\Libs: -L${{libdir}} -lpanto
+        \\Cflags: -I${{includedir}}
+        \\
+    , .{zon.version}));
+
     const lib = b.addLibrary(.{
         .name = "panto",
         .linkage = linkage,
@@ -44,6 +58,7 @@ pub fn build(b: *std.Build) void {
     lib.installHeader(b.path("include/panto.h"), "panto.h");
     lib.installHeader(version_header, "panto_version.h");
     b.installArtifact(lib);
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(pc_file, .lib, "pkgconfig/libpanto.pc").step);
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
@@ -71,7 +86,25 @@ pub fn build(b: *std.Build) void {
     });
     const run_abi_layout_tests = b.addRunArtifact(abi_layout_tests);
 
+    const c_smoke = b.addExecutable(.{
+        .name = "c_smoke",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    c_smoke.root_module.addCSourceFile(.{
+        .file = b.path("test/c_smoke.c"),
+        .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic" },
+    });
+    c_smoke.root_module.addIncludePath(b.path("include"));
+    c_smoke.root_module.addIncludePath(wf.getDirectory());
+    c_smoke.root_module.linkLibrary(lib);
+    const run_c_smoke = b.addRunArtifact(c_smoke);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_abi_layout_tests.step);
+    test_step.dependOn(&run_c_smoke.step);
 }
