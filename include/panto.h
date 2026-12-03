@@ -445,7 +445,7 @@ PANTO_API bool panto_part_is_dirty(const panto_part_t *part);
 
 /** Source byte spans into the original source buffer when valid == true. */
 PANTO_API panto_span_t panto_part_raw_span(const panto_part_t *part);
-PANTO_API panto_span_t panto_part_header_nspan(const panto_part_t *part);
+PANTO_API panto_span_t panto_part_header_span(const panto_part_t *part);
 PANTO_API panto_span_t panto_part_body_span(const panto_part_t *part);
 
 /**
