@@ -279,12 +279,13 @@ pub const Parser = struct {
             if (headerlib.Header.parseMediaType(ct_header.value)) |mt| {
                 if (std.ascii.eqlIgnoreCase(mt.typ, "multipart")) {
                     const param_opt = headerlib.Header.findParam(ct_header.value, "boundary");
-                    const bad_boundary = param_opt == null or
+                    const missing_or_len = param_opt == null or
                         param_opt.?.value.len == 0 or
-                        param_opt.?.value.len > 70 or
-                        (self.opts.mode == .strict and param_opt.?.unterminated_quote);
+                        param_opt.?.value.len > 70;
+                    const bad_strict_syntax = param_opt != null and
+                        (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(param_opt.?.value));
 
-                    if (bad_boundary) {
+                    if (missing_or_len or (self.opts.mode == .strict and bad_strict_syntax)) {
                         if (self.opts.mode == .strict) {
                             return self.fail(Error.InvalidSyntax, ct_header.span.offset, "multipart Content-Type missing valid boundary parameter");
                         }
@@ -296,6 +297,15 @@ pub const Parser = struct {
                             .part = part,
                         }) catch return Error.OutOfMemory;
                     } else {
+                        if (bad_strict_syntax) {
+                            self.doc.addDiagnostic(.{
+                                .code = .malformed_header,
+                                .severity = .warning,
+                                .span = ct_header.span,
+                                .message = "multipart boundary violates RFC 2046 bchars syntax",
+                                .part = part,
+                            }) catch return Error.OutOfMemory;
+                        }
                         try self.checkCompositeCte(part);
                         part.kind = .multipart;
                         part.boundary = param_opt.?.value;
@@ -303,7 +313,7 @@ pub const Parser = struct {
                         return self.parseMultipartBody(part, body_base_offset, body_slice, depth);
                     }
                 } else if (std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "rfc822")) {
-                    // RFC 2045 §6.4 forbids base64/quoted-printable on message/rfc822.
+                    // RFC 2045 Section 6.4 forbids base64/quoted-printable on message/rfc822.
                     try self.checkCompositeCte(part);
                     if (self.opts.recursive_message) {
                         part.kind = .message;
@@ -315,7 +325,7 @@ pub const Parser = struct {
                         return;
                     }
                 } else if (std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "global")) {
-                    // RFC 6532 §3.5 & §3.7: message/global permits any CTE (including base64/quoted-printable).
+                    // RFC 6532 Sections 3.5 & 3.7: message/global permits any CTE (including base64/quoted-printable).
                     // Only recurse into unencoded (identity CTE) message/global payloads; keep encoded ones as .leaf.
                     const cte = part.cte();
                     if (self.opts.recursive_message and cte != .cte_base64 and cte != .cte_quoted_printable) {
@@ -327,6 +337,20 @@ pub const Parser = struct {
                         }
                         return;
                     }
+                }
+            }
+        } else if (part.parent) |parent| {
+            // RFC 2046 Section 5.1.5: inside multipart/digest, an untyped child defaults to message/rfc822.
+            if (parent.isMultipartDigest()) {
+                try self.checkCompositeCte(part);
+                if (self.opts.recursive_message) {
+                    part.kind = .message;
+                    part.body = .empty;
+                    if (body_slice.len > 0) {
+                        const child = try self.attachParsedChild(part);
+                        try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
+                    }
+                    return;
                 }
             }
         }
@@ -880,4 +904,39 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
     });
     try serializerlib.Serializer.writeDoc(doc_mp, .{}, &w);
     try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Preamble line\r\n\r\n--real\r\n") != null);
+
+    // 4. RFC 2046 Section 5.1.5: multipart/digest untyped child defaults to message/rfc822
+    const digest =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/digest; boundary=\"dig\"\r\n" ++
+        "\r\n" ++
+        "--dig\r\n" ++
+        "\r\n" ++
+        "From: alice@example.com\r\n" ++
+        "Subject: Item 1\r\n" ++
+        "\r\n" ++
+        "Digest item body\r\n" ++
+        "--dig--";
+    const doc_dig = try parse(digest, .{ .mode = .strict, .recursive_message = true }, true, null);
+    defer doc_dig.destroy();
+    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc_dig.root.kind);
+    try std.testing.expectEqual(@as(usize, 1), doc_dig.root.children.items.len);
+    const dig_child = doc_dig.root.children.items[0];
+    try std.testing.expectEqual(abi_types.PantoPartKind.message, dig_child.kind);
+    try std.testing.expectEqual(@as(usize, 1), dig_child.children.items.len);
+    try std.testing.expectEqualStrings("Digest item body", dig_child.children.items[0].bodyRaw());
+
+    // 5. RFC 2046 Section 5.1.1: trailing space in boundary rejected in strict, warned in lenient
+    const bad_b =
+        "Content-Type: multipart/mixed; boundary=\"trail \"\r\n" ++
+        "\r\n" ++
+        "--trail \r\n" ++
+        "\r\n" ++
+        "hi\r\n" ++
+        "--trail --";
+    try std.testing.expectError(Error.InvalidSyntax, parse(bad_b, .{ .mode = .strict }, true, null));
+    const doc_bad_b = try parse(bad_b, .{ .mode = .lenient }, true, null);
+    defer doc_bad_b.destroy();
+    try std.testing.expect(doc_bad_b.diagnostics.items.len >= 1);
+    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_bad_b.diagnostics.items[0].code);
 }

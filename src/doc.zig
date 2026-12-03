@@ -404,21 +404,8 @@ pub const Part = struct {
             return Error.InvalidState;
         }
 
-        if (boundary.len > 70) {
+        if (boundary.len > 0 and !isValidBoundary(boundary)) {
             return Error.InvalidArgument;
-        }
-
-        if (boundary.len > 0) {
-            // last char must be bcharnospace.
-            if (!isBcharNoSpace(boundary[boundary.len - 1])) {
-                return Error.InvalidArgument;
-            }
-
-            for (boundary[0 .. boundary.len - 1]) |c| {
-                if (c != ' ' and !isBcharNoSpace(c)) {
-                    return Error.InvalidArgument;
-                }
-            }
         }
 
         if (boundary.len == 0) {
@@ -461,6 +448,22 @@ pub const Part = struct {
         self.markDirty();
     }
 
+    /// Validates RFC 2046 Section 5.1.1 boundary BNF: 0*69<bchars> bcharsnospace.
+    pub fn isValidBoundary(boundary: []const u8) bool {
+        if (boundary.len == 0 or boundary.len > 70) {
+            return false;
+        }
+        if (!isBcharNoSpace(boundary[boundary.len - 1])) {
+            return false;
+        }
+        for (boundary[0 .. boundary.len - 1]) |c| {
+            if (c != ' ' and !isBcharNoSpace(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn isBcharNoSpace(c: u8) bool {
         return switch (c) {
             '0'...'9',
@@ -483,9 +486,20 @@ pub const Part = struct {
         };
     }
 
-    pub fn isMessageRfc822(self: *const Part) bool {
+    pub fn isMultipartDigest(self: *const Part) bool {
         const idx = self.findHeader("Content-Type", 0) orelse return false;
-        return headers.Header.isMessageRfc822(self.headers.items[idx].value);
+        return headers.Header.isMultipartDigest(self.headers.items[idx].value);
+    }
+
+    pub fn isMessageRfc822(self: *const Part) bool {
+        if (self.findHeader("Content-Type", 0)) |idx| {
+            return headers.Header.isMessageRfc822(self.headers.items[idx].value);
+        }
+        // RFC 2046 Section 5.1.5: untyped child of multipart/digest defaults to message/rfc822.
+        if (self.parent) |p| {
+            return p.isMultipartDigest();
+        }
+        return false;
     }
 
     pub fn isMessageGlobal(self: *const Part) bool {

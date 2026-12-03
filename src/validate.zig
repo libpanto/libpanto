@@ -227,6 +227,19 @@ const Validator = struct {
                             );
                         };
                     },
+                    .cte_8bit => {
+                        ctelib.encode(.cte_8bit, bytes, &nw) catch {
+                            const code: abi_types.PantoDiagCode = if (hasLineExceeding(bytes, 998)) .line_too_long else .none;
+                            self.emit(
+                                code,
+                                .err,
+                                part.body_span,
+                                "leaf body violates 8bit CTE constraints",
+                                part,
+                                .err_encoding_violation,
+                            );
+                        };
+                    },
                     else => {},
                 }
             },
@@ -416,4 +429,36 @@ test "validateDoc returns ok for a clean RFC-compliant document" {
 
     const res = validateDoc(doc, null, null);
     try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+}
+
+test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 2045 Section 2.8)" {
+    const doc = try doclib.Document.create(null, .leaf);
+    defer doc.destroy();
+    try doc.root.addHeader("MIME-Version", "1.0");
+    try doc.root.addHeader("Content-Type", "text/plain; charset=utf-8");
+
+    // Valid 8bit UTF-8 passes
+    try doc.root.setBodyRaw("caf\xc3\xa9\r\n", .cte_8bit);
+    try std.testing.expectEqual(abi_types.PantoStatus.ok, validateDoc(doc, null, null).status);
+
+    // Embedded NUL violates 8bit
+    try doc.root.setBodyRaw("caf\x00\xc3\xa9", .cte_8bit);
+    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validateDoc(doc, null, null).status);
+
+    // >998 octet line violates 8bit with .line_too_long diagnostic
+    const long_line: [999]u8 = @splat(0xC3);
+    try doc.root.setBodyRaw(&long_line, .cte_8bit);
+    const State = struct {
+        saw_long: bool = false,
+        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (diag.code == .line_too_long) {
+                self.saw_long = true;
+            }
+            return true;
+        }
+    };
+    var st = State{};
+    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validateDoc(doc, &State.cb, &st).status);
+    try std.testing.expect(st.saw_long);
 }

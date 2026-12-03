@@ -46,33 +46,41 @@ pub const Header = struct {
         }
     }
 
-    // for long values, unfold by removing \r\n before whitespace so that value becomes single line value.
+    // Unfold long header values by removing CRLF (or bare LF from lenient parsing) before SP/HTAB.
     pub fn unfold(allocator: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]const u8 {
-        var lf_count: usize = 0;
+        var strip_bytes: usize = 0;
         var i: usize = 0;
 
         while (i < raw.len) {
             const c = raw[i];
             if (i + 2 < raw.len and c == '\r' and raw[i + 1] == '\n' and (raw[i + 2] == ' ' or raw[i + 2] == '\t')) {
-                lf_count += 1;
-                i = i + 2;
+                strip_bytes += 2;
+                i += 2;
+                continue;
+            }
+            if (i + 1 < raw.len and c == '\n' and (raw[i + 1] == ' ' or raw[i + 1] == '\t')) {
+                strip_bytes += 1;
+                i += 1;
                 continue;
             }
             i += 1;
         }
 
-        if (lf_count == 0) {
+        if (strip_bytes == 0) {
             return raw;
         }
 
-        const buf = try allocator.alloc(u8, raw.len - (lf_count * 2));
+        const buf = try allocator.alloc(u8, raw.len - strip_bytes);
 
         i = 0;
         var p: usize = 0;
         while (i < raw.len) {
-            // skip over \r\n when followed by whitespace, otherwise copy to buf.
             if (i + 2 < raw.len and raw[i] == '\r' and raw[i + 1] == '\n' and (raw[i + 2] == ' ' or raw[i + 2] == '\t')) {
-                i = i + 2;
+                i += 2;
+                continue;
+            }
+            if (i + 1 < raw.len and raw[i] == '\n' and (raw[i + 1] == ' ' or raw[i + 1] == '\t')) {
+                i += 1;
                 continue;
             }
 
@@ -205,6 +213,11 @@ pub const Header = struct {
     pub fn isMultipartRelated(value: []const u8) bool {
         const mt = parseMediaType(value) orelse return false;
         return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "related");
+    }
+
+    pub fn isMultipartDigest(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "digest");
     }
 
     pub fn isMessageRfc822(value: []const u8) bool {
@@ -351,6 +364,12 @@ test "Header.unfold and eqlIgnoreCase" {
     const unfolded = try Header.unfold(a, folded);
     defer a.free(unfolded);
     try std.testing.expectEqualStrings("multipart/mixed; boundary=\"abc\";\tcharset=\"utf-8\"", unfolded);
+
+    // Bare-LF folded value (from lenient / Unix parsing) unfolds cleanly too
+    const lf_folded = "hello\n world\n\t!";
+    const lf_unfolded = try Header.unfold(a, lf_folded);
+    defer a.free(lf_unfolded);
+    try std.testing.expectEqualStrings("hello world\t!", lf_unfolded);
 
     // Case-insensitive header name matching
     try std.testing.expect(Header.eqlIgnoreCase("Content-Type", "content-type"));
