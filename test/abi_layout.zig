@@ -215,3 +215,19 @@ test "C ABI: parse mode, diag enums, parse flags, panto_parse_options_t, and pan
     try std.testing.expectEqual(@sizeOf(c.panto_diag_callback_t), @sizeOf(abi.PantoDiagCallback));
     try std.testing.expectEqual(@alignOf(c.panto_diag_callback_t), @alignOf(abi.PantoDiagCallback));
 }
+
+test "C ABI: every panto_* function in panto.h resolves to an exported symbol" {
+    @setEvalBranchQuota(20_000);
+    comptime var fn_count: usize = 0;
+    inline for (comptime std.meta.declarations(c)) |decl_name| {
+        if (comptime std.mem.startsWith(u8, decl_name, "panto_")) {
+            const val = @field(c, decl_name);
+            if (@typeInfo(@TypeOf(val)) == .@"fn") {
+                const ptr: *const anyopaque = @ptrCast(&val);
+                std.mem.doNotOptimizeAway(ptr);
+                fn_count += 1;
+            }
+        }
+    }
+    try std.testing.expect(fn_count >= 64);
+}

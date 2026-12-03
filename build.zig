@@ -84,6 +84,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    abi_layout_tests.root_module.linkLibrary(lib);
     const run_abi_layout_tests = b.addRunArtifact(abi_layout_tests);
 
     const c_smoke = b.addExecutable(.{
