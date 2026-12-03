@@ -940,3 +940,97 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
     try std.testing.expect(doc_bad_b.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_bad_b.diagnostics.items[0].code);
 }
+
+test "fuzz Parser, Validator, and Lossless Round-Trip" {
+    const serializerlib = @import("serializer.zig");
+    const validatelib = @import("validate.zig");
+    const writerlib = @import("writer.zig");
+
+    const DynSink = struct {
+        alloc: std.mem.Allocator,
+        list: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.list.deinit(self.alloc);
+        }
+
+        fn reset(self: *@This()) void {
+            self.list.clearRetainingCapacity();
+        }
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (len == 0) {
+                return .ok;
+            }
+            self.list.appendSlice(self.alloc, data.?[0..len]) catch return .err_oom;
+            return .ok;
+        }
+
+        fn pantoWriter(self: *@This()) abi_types.PantoWriter {
+            return .{
+                .struct_size = @sizeOf(abi_types.PantoWriter),
+                .ctx = self,
+                .write = &writeCb,
+            };
+        }
+    };
+
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [8192]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            const lenient_opts: Options = .{
+                .mode = .lenient,
+                .recursive_message = true,
+                .max_depth = 16,
+                .max_parts = 256,
+            };
+
+            if (parse(input, lenient_opts, true, null)) |doc| {
+                defer doc.destroy();
+
+                _ = validatelib.validateDoc(doc, null, null);
+
+                var sink = DynSink{ .alloc = std.testing.allocator };
+                defer sink.deinit();
+                var w = try writerlib.Writer.init(sink.pantoWriter());
+
+                // Lossless write must either return an expected serializer error (e.g. illegal composite CTE)
+                // or reproduce the exact input bytes verbatim.
+                if (serializerlib.Serializer.writeDoc(doc, .{}, &w)) |_| {
+                    try std.testing.expectEqualSlices(u8, input, sink.list.items);
+                } else |_| {}
+
+                // Canonical write must never panic.
+                sink.reset();
+                serializerlib.Serializer.writeDoc(doc, .{
+                    .canonicalize = true,
+                    .regenerate_colliding_boundary = true,
+                }, &w) catch {};
+            } else |_| {}
+
+            // Strict mode must also never panic or leak.
+            const strict_opts: Options = .{
+                .mode = .strict,
+                .recursive_message = true,
+                .max_depth = 16,
+                .max_parts = 256,
+            };
+            if (parse(input, strict_opts, true, null)) |sdoc| {
+                sdoc.destroy();
+            } else |_| {}
+        }
+    };
+
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            "",
+            "Subject: Hi\r\n\r\nHello",
+            "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\n\r\nhi\r\n--b--",
+            "Content-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nSubject: A\r\n\r\nx\r\n--d--",
+            "Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nbody",
+            "Content-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj",
+        },
+    });
+}

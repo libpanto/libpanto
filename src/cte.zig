@@ -783,3 +783,86 @@ test "cte selectAuto picks 7bit, quoted-printable, or base64" {
         try std.testing.expectEqualSlices(u8, sample, dec_sink.written());
     }
 }
+
+test "fuzz cte base64, quoted-printable, and auto encode/decode round-trip" {
+    const DynSink = struct {
+        alloc: std.mem.Allocator,
+        list: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.list.deinit(self.alloc);
+        }
+
+        fn reset(self: *@This()) void {
+            self.list.clearRetainingCapacity();
+        }
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (len == 0) {
+                return .ok;
+            }
+            self.list.appendSlice(self.alloc, data.?[0..len]) catch return .err_oom;
+            return .ok;
+        }
+
+        fn pantoWriter(self: *@This()) types.PantoWriter {
+            return .{
+                .struct_size = @sizeOf(types.PantoWriter),
+                .ctx = self,
+                .write = &writeCb,
+            };
+        }
+    };
+
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            var enc = DynSink{ .alloc = std.testing.allocator };
+            defer enc.deinit();
+            var dec = DynSink{ .alloc = std.testing.allocator };
+            defer dec.deinit();
+
+            var enc_w = try writer.Writer.init(enc.pantoWriter());
+            var dec_w = try writer.Writer.init(dec.pantoWriter());
+
+            // Arbitrary decode must never panic
+            decode(.cte_base64, input, &dec_w) catch {};
+            dec.reset();
+            decode(.cte_quoted_printable, input, &dec_w) catch {};
+            dec.reset();
+
+            // Base64 encode -> decode must round-trip identically
+            try encode(.cte_base64, input, &enc_w);
+            try decode(.cte_base64, enc.list.items, &dec_w);
+            try std.testing.expectEqualSlices(u8, input, dec.list.items);
+
+            // Quoted-printable encode -> decode must round-trip identically
+            enc.reset();
+            dec.reset();
+            try encode(.cte_quoted_printable, input, &enc_w);
+            try decode(.cte_quoted_printable, enc.list.items, &dec_w);
+            try std.testing.expectEqualSlices(u8, input, dec.list.items);
+
+            // Auto encode -> decode must round-trip identically
+            enc.reset();
+            dec.reset();
+            const chosen = selectAuto(input);
+            try encode(.cte_auto, input, &enc_w);
+            try decode(chosen, enc.list.items, &dec_w);
+            try std.testing.expectEqualSlices(u8, input, dec.list.items);
+        }
+    };
+
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            "",
+            "hello world\r\n",
+            "caf\xc3\xa9 = \t \r\n",
+            "trailing space ",
+            "=\r\n=3D=00=FF",
+            "\x00\x01\x02\xFE\xFF\r\n\n\r",
+        },
+    });
+}

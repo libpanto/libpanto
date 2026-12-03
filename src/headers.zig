@@ -417,3 +417,34 @@ test "Header structured CFWS/comment parsing (RFC 2045 §5.1 / §6.1 / RFC 5322 
     const p2 = Header.findParam("multipart/mixed; boundary=\"unterminated", "boundary").?;
     try std.testing.expect(p2.unterminated_quote);
 }
+
+test "fuzz Header structured scanners, validateValue, and unfold" {
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            Header.validateName(input) catch {};
+            Header.validateValue(input) catch {};
+            _ = Header.singleToken(input);
+            _ = Header.parseMediaType(input);
+            _ = Header.findParam(input, "boundary");
+            _ = Header.findParam(input, "type");
+
+            const unfolded = try Header.unfold(std.testing.allocator, input);
+            if (unfolded.ptr != input.ptr) {
+                std.testing.allocator.free(unfolded);
+            }
+        }
+    };
+
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            "",
+            "multipart/mixed; boundary=\"abc\"",
+            "multipart/mixed (nested (comment \\))); (a; boundary=fake) boundary=real(tail)",
+            "text/plain;\r\n charset=\"utf-8\"\n\t; extra=1",
+            "(((((((\\",
+            "\"unterminated\\",
+        },
+    });
+}
