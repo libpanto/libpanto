@@ -43,6 +43,45 @@ pub const PantoLineEnding = enum(u32) {
     _,
 };
 
+pub const PantoParseMode = enum(u32) {
+    lenient = 0,
+    strict = 1,
+    _,
+};
+
+pub const PantoDiagSeverity = enum(u32) {
+    info = 0,
+    warning = 1,
+    err = 2,
+    _,
+};
+
+pub const PantoDiagCode = enum(u32) {
+    none = 0,
+    missing_mime_version = 1,
+    missing_closing_boundary = 2,
+    line_too_long = 3,
+    bare_lf = 4,
+    bare_cr = 5,
+    illegal_composite_cte = 6,
+    unknown_cte = 7,
+    malformed_header = 8,
+    duplicate_content_id = 9,
+    boundary_collision = 10,
+    missing_related_type = 11,
+    truncated_part = 12,
+    invalid_base64 = 13,
+    invalid_quoted_printable = 14,
+    _,
+};
+
+pub const PantoParseFlags = struct {
+    pub const none: u32 = 0;
+    pub const recursive_message: u32 = 1 << 0;
+    pub const allow_bare_lf: u32 = 1 << 1;
+    pub const allow_missing_close_boundary: u32 = 1 << 2;
+};
+
 pub const PantoWriteFlags = struct {
     pub const lossless: u32 = 0;
     pub const canonicalize: u32 = 1 << 0;
@@ -50,10 +89,32 @@ pub const PantoWriteFlags = struct {
     pub const regenerate_colliding_boundary: u32 = 1 << 2;
 };
 
+pub const PantoParseOptions = extern struct {
+    struct_size: u32,
+    allocator: ?*const PantoAllocator,
+    mode: PantoParseMode,
+    flags: u32,
+    max_depth: u32,
+    max_parts: u32,
+    max_headers_per_part: u32,
+    max_header_bytes: usize,
+    max_line_bytes: usize,
+    max_total_bytes: usize,
+};
+
 pub const PantoWriteOptions = extern struct {
     struct_size: u32,
     flags: u32,
     line_ending: PantoLineEnding,
+};
+
+pub const PantoDiagnostic = extern struct {
+    struct_size: u32,
+    code: PantoDiagCode,
+    severity: PantoDiagSeverity,
+    span: PantoSpan,
+    message: PantoSlice,
+    part: ?*const PantoPart,
 };
 
 pub const PantoDoc = opaque {};

@@ -154,3 +154,61 @@ test "C ABI: panto_line_ending_t, write flags, and panto_write_options_t" {
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_write_options_t, "flags")), @sizeOf(@FieldType(abi.PantoWriteOptions, "flags")));
     try std.testing.expectEqual(@sizeOf(@FieldType(c.panto_write_options_t, "line_ending")), @sizeOf(@FieldType(abi.PantoWriteOptions, "line_ending")));
 }
+
+test "C ABI: parse mode, diag enums, parse flags, panto_parse_options_t, and panto_diagnostic_t" {
+    try std.testing.expectEqual(@sizeOf(c.panto_parse_mode_t), @sizeOf(abi.PantoParseMode));
+    try std.testing.expectEqual(@alignOf(c.panto_parse_mode_t), @alignOf(abi.PantoParseMode));
+    try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_LENIENT), @backingInt(abi.PantoParseMode.lenient));
+    try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_STRICT), @backingInt(abi.PantoParseMode.strict));
+
+    try std.testing.expectEqual(@sizeOf(c.panto_diag_severity_t), @sizeOf(abi.PantoDiagSeverity));
+    try std.testing.expectEqual(@alignOf(c.panto_diag_severity_t), @alignOf(abi.PantoDiagSeverity));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INFO), @backingInt(abi.PantoDiagSeverity.info));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_WARNING), @backingInt(abi.PantoDiagSeverity.warning));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_ERROR), @backingInt(abi.PantoDiagSeverity.err));
+
+    try std.testing.expectEqual(@sizeOf(c.panto_diag_code_t), @sizeOf(abi.PantoDiagCode));
+    try std.testing.expectEqual(@alignOf(c.panto_diag_code_t), @alignOf(abi.PantoDiagCode));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_NONE), @backingInt(abi.PantoDiagCode.none));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_MISSING_MIME_VERSION), @backingInt(abi.PantoDiagCode.missing_mime_version));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_MISSING_CLOSING_BOUNDARY), @backingInt(abi.PantoDiagCode.missing_closing_boundary));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_LINE_TOO_LONG), @backingInt(abi.PantoDiagCode.line_too_long));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_BARE_LF), @backingInt(abi.PantoDiagCode.bare_lf));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_BARE_CR), @backingInt(abi.PantoDiagCode.bare_cr));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_ILLEGAL_COMPOSITE_CTE), @backingInt(abi.PantoDiagCode.illegal_composite_cte));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_UNKNOWN_CTE), @backingInt(abi.PantoDiagCode.unknown_cte));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_MALFORMED_HEADER), @backingInt(abi.PantoDiagCode.malformed_header));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_DUPLICATE_CONTENT_ID), @backingInt(abi.PantoDiagCode.duplicate_content_id));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_BOUNDARY_COLLISION), @backingInt(abi.PantoDiagCode.boundary_collision));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_MISSING_RELATED_TYPE), @backingInt(abi.PantoDiagCode.missing_related_type));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_TRUNCATED_PART), @backingInt(abi.PantoDiagCode.truncated_part));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_BASE64), @backingInt(abi.PantoDiagCode.invalid_base64));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_QUOTED_PRINTABLE), @backingInt(abi.PantoDiagCode.invalid_quoted_printable));
+
+    try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_NONE), abi.PantoParseFlags.none);
+    try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_RECURSIVE_MESSAGE), abi.PantoParseFlags.recursive_message);
+    try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_ALLOW_BARE_LF), abi.PantoParseFlags.allow_bare_lf);
+    try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_ALLOW_MISSING_CLOSE_BOUNDARY), abi.PantoParseFlags.allow_missing_close_boundary);
+
+    try std.testing.expectEqual(@sizeOf(c.panto_parse_options_t), @sizeOf(abi.PantoParseOptions));
+    try std.testing.expectEqual(@alignOf(c.panto_parse_options_t), @alignOf(abi.PantoParseOptions));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "struct_size"), @offsetOf(abi.PantoParseOptions, "struct_size"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "allocator"), @offsetOf(abi.PantoParseOptions, "allocator"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "mode"), @offsetOf(abi.PantoParseOptions, "mode"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "flags"), @offsetOf(abi.PantoParseOptions, "flags"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "max_depth"), @offsetOf(abi.PantoParseOptions, "max_depth"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "max_parts"), @offsetOf(abi.PantoParseOptions, "max_parts"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "max_headers_per_part"), @offsetOf(abi.PantoParseOptions, "max_headers_per_part"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "max_header_bytes"), @offsetOf(abi.PantoParseOptions, "max_header_bytes"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "max_line_bytes"), @offsetOf(abi.PantoParseOptions, "max_line_bytes"));
+    try std.testing.expectEqual(@offsetOf(c.panto_parse_options_t, "max_total_bytes"), @offsetOf(abi.PantoParseOptions, "max_total_bytes"));
+
+    try std.testing.expectEqual(@sizeOf(c.panto_diagnostic_t), @sizeOf(abi.PantoDiagnostic));
+    try std.testing.expectEqual(@alignOf(c.panto_diagnostic_t), @alignOf(abi.PantoDiagnostic));
+    try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "struct_size"), @offsetOf(abi.PantoDiagnostic, "struct_size"));
+    try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "code"), @offsetOf(abi.PantoDiagnostic, "code"));
+    try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "severity"), @offsetOf(abi.PantoDiagnostic, "severity"));
+    try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "span"), @offsetOf(abi.PantoDiagnostic, "span"));
+    try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "message"), @offsetOf(abi.PantoDiagnostic, "message"));
+    try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "part"), @offsetOf(abi.PantoDiagnostic, "part"));
+}

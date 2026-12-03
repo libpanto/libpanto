@@ -19,11 +19,20 @@ pub const Error = error{
     WriteFailed,
 };
 
+pub const Diagnostic = struct {
+    code: abi_types.PantoDiagCode,
+    severity: abi_types.PantoDiagSeverity,
+    span: abi_types.PantoSpan,
+    message: []const u8,
+    part: ?*const Part,
+};
+
 pub const Document = struct {
     backing: alloc.BackingAllocator,
     arena: std.heap.ArenaAllocator,
     root: *Part,
     source: []const u8,
+    diagnostics: std.ArrayList(Diagnostic),
 
     pub fn create(raw_allocator: ?*const abi_types.PantoAllocator, root_kind: abi_types.PantoPartKind) Error!*Document {
         try validateKind(root_kind);
@@ -33,6 +42,7 @@ pub const Document = struct {
         const doc = try backing.allocator().create(Document);
         doc.backing = backing;
         doc.source = "";
+        doc.diagnostics = .empty;
 
         errdefer {
             var b = doc.backing;
@@ -68,6 +78,10 @@ pub const Document = struct {
 
     pub fn fromOpaqueConst(ptr: *const abi_types.PantoDoc) *const Document {
         return @ptrCast(@alignCast(ptr));
+    }
+
+    pub fn addDiagnostic(self: *Document, diag: Diagnostic) Error!void {
+        return self.diagnostics.append(self.arena.allocator(), diag);
     }
 
     pub fn createPart(self: *Document, kind: abi_types.PantoPartKind) Error!*Part {

@@ -110,6 +110,60 @@ enum {
 };
 
 /**
+ * Parse strictness mode for handling malformed/untrusted input.
+ */
+typedef uint32_t panto_parse_mode_t;
+enum {
+    PANTO_PARSE_LENIENT = 0u, /* recover when possible and record panto_diagnostic_t entries */
+    PANTO_PARSE_STRICT  = 1u  /* fail with PANTO_ERR_SYNTAX on RFC violations */
+};
+
+/**
+ * Severity level for parse and validation diagnostics.
+ */
+typedef uint32_t panto_diag_severity_t;
+enum {
+    PANTO_DIAG_INFO    = 0u,
+    PANTO_DIAG_WARNING = 1u,
+    PANTO_DIAG_ERROR   = 2u
+};
+
+/**
+ * Diagnostic codes emitted during parsing (lenient mode) or validation.
+ */
+typedef uint32_t panto_diag_code_t;
+enum {
+    PANTO_DIAG_NONE                     = 0u,
+    PANTO_DIAG_MISSING_MIME_VERSION     = 1u,
+    PANTO_DIAG_MISSING_CLOSING_BOUNDARY = 2u,
+    PANTO_DIAG_LINE_TOO_LONG            = 3u, /* > 998 octets */
+    PANTO_DIAG_BARE_LF                  = 4u,
+    PANTO_DIAG_BARE_CR                  = 5u,
+    PANTO_DIAG_ILLEGAL_COMPOSITE_CTE    = 6u, /* base64/QP on multipart or message composite type */
+    PANTO_DIAG_UNKNOWN_CTE              = 7u,
+    PANTO_DIAG_MALFORMED_HEADER         = 8u,
+    PANTO_DIAG_DUPLICATE_CONTENT_ID     = 9u,
+    PANTO_DIAG_BOUNDARY_COLLISION       = 10u,
+    PANTO_DIAG_MISSING_RELATED_TYPE     = 11u, /* RFC 2387 multipart/related missing type= */
+    PANTO_DIAG_TRUNCATED_PART           = 12u,
+    PANTO_DIAG_INVALID_BASE64           = 13u,
+    PANTO_DIAG_INVALID_QUOTED_PRINTABLE = 14u
+};
+
+/**
+ * Parse option flags (bitmask).
+ */
+enum {
+    PANTO_PARSE_FLAG_NONE                         = 0u,
+    /** Parse message/rfc822 and message/global bodies recursively as PANTO_PART_MESSAGE. */
+    PANTO_PARSE_FLAG_RECURSIVE_MESSAGE            = 1u << 0,
+    /** Accept bare LF line endings without failing even in PANTO_PARSE_STRICT mode. */
+    PANTO_PARSE_FLAG_ALLOW_BARE_LF                = 1u << 1,
+    /** Accept truncated multipart without a closing "--boundary--" in strict mode. */
+    PANTO_PARSE_FLAG_ALLOW_MISSING_CLOSE_BOUNDARY = 1u << 2
+};
+
+/**
  * Write option flags (bitmask).
  */
 enum {
@@ -212,6 +266,24 @@ typedef struct {
 } panto_header_t;
 
 /**
+ * Configuration and security/DoS limits for parsing untrusted MIME input.
+ * Initialize with panto_parse_options_init() before overriding fields.
+ * A limit field set to 0 means "use library default".
+ */
+typedef struct {
+    uint32_t                 struct_size;          /* must be sizeof(panto_parse_options_t) */
+    const panto_allocator_t *allocator;            /* NULL = default allocator */
+    panto_parse_mode_t       mode;                 /* default: PANTO_PARSE_LENIENT */
+    uint32_t                 flags;                /* bitmask of PANTO_PARSE_FLAG_* */
+    uint32_t                 max_depth;            /* default: 64 */
+    uint32_t                 max_parts;            /* default: 10000 */
+    uint32_t                 max_headers_per_part; /* default: 1000 */
+    size_t                   max_header_bytes;     /* default: 1 MiB per entity header block */
+    size_t                   max_line_bytes;       /* default: 64 KiB (lenient) / 998 (strict) */
+    size_t                   max_total_bytes;      /* default: 256 MiB */
+} panto_parse_options_t;
+
+/**
  * Configuration for serializing a document or subtree.
  * Initialize with panto_write_options_init() before overriding fields.
  */
@@ -220,6 +292,18 @@ typedef struct {
     uint32_t            flags;       /* bitmask of PANTO_WRITE_FLAG_* */
     panto_line_ending_t line_ending; /* default: PANTO_EOL_PRESERVE */
 } panto_write_options_t;
+
+/**
+ * Non-fatal diagnostic entry produced by lenient parsing or validation.
+ */
+typedef struct {
+    uint32_t              struct_size; /* must be sizeof(panto_diagnostic_t) */
+    panto_diag_code_t     code;
+    panto_diag_severity_t severity;
+    panto_span_t          span;        /* source span if known */
+    panto_slice_t         message;     /* borrowed UTF-8 description */
+    const panto_part_t   *part;        /* affected entity, or NULL if document-level */
+} panto_diagnostic_t;
 
 /* ========================================================================= *
  *  Initialization & Utility Helpers                                         *
@@ -230,6 +314,9 @@ PANTO_API void panto_error_init(panto_error_t *err);
 
 /** Return a static, NUL-terminated English name/summary for a panto_status_t. */
 PANTO_API const char *panto_status_string(panto_status_t code);
+
+/** Populate panto_parse_options_t with safe defaults for untrusted inputs. */
+PANTO_API void panto_parse_options_init(panto_parse_options_t *opts);
 
 /** Populate panto_write_options_t with lossless defaults. */
 PANTO_API void panto_write_options_init(panto_write_options_t *opts);
@@ -242,7 +329,7 @@ PANTO_API void panto_write_options_init(panto_write_options_t *opts);
 PANTO_API void panto_bytes_free(const panto_allocator_t *allocator, panto_bytes_t bytes);
 
 /* ========================================================================= *
- *  Document Lifecycle                                                       *
+ *  Document Lifecycle & Parsing                                             *
  * ========================================================================= */
 
 /**
@@ -255,10 +342,38 @@ PANTO_API panto_status_t panto_doc_new(const panto_allocator_t *allocator,
                                        panto_error_t *err);
 
 /**
+ * Parse a MIME message from an in-memory byte slice, copying the input into
+ * document-owned storage so the caller may free `input` immediately after return.
+ * `opts` may be NULL to use default parse options.
+ */
+PANTO_API panto_status_t panto_parse_bytes(panto_slice_t input,
+                                           const panto_parse_options_t *opts,
+                                           panto_doc_t **out_doc,
+                                           panto_error_t *err);
+
+/**
+ * Zero-copy variant of panto_parse_bytes().
+ * The backing memory of `input` MUST remain valid and immutable for the entire
+ * lifetime of `*out_doc` (until panto_doc_destroy() is called).
+ * Ideal for mmap'd files or caller-pinned buffers.
+ */
+PANTO_API panto_status_t panto_parse_bytes_borrowed(panto_slice_t input,
+                                                    const panto_parse_options_t *opts,
+                                                    panto_doc_t **out_doc,
+                                                    panto_error_t *err);
+
+/**
  * Destroy a document and free all resources owned by it, including all
  * attached and detached panto_part_t handles. Safe to call with doc == NULL.
  */
 PANTO_API void panto_doc_destroy(panto_doc_t *doc);
+
+/**
+ * Return the original backing source buffer for a parsed document, or {NULL, 0}
+ * for documents created via panto_doc_new().
+ * Offsets in panto_span_t index directly into this slice.
+ */
+PANTO_API panto_slice_t panto_doc_source_bytes(const panto_doc_t *doc);
 
 /** Return the mutable root entity of `doc`. Never NULL for a valid doc. */
 PANTO_API panto_part_t *panto_doc_root(panto_doc_t *doc);
@@ -278,6 +393,21 @@ PANTO_API panto_status_t panto_doc_set_root(panto_doc_t *doc,
                                             panto_part_t *new_root,
                                             panto_part_t **out_old_root,
                                             panto_error_t *err);
+
+/* ========================================================================= *
+ *  Diagnostics                                                              *
+ * ========================================================================= */
+
+/** Return the number of non-fatal diagnostics recorded during parsing. */
+PANTO_API size_t panto_doc_parse_diagnostic_count(const panto_doc_t *doc);
+
+/**
+ * Read the parse diagnostic at index `idx`.
+ * Caller must set `out->struct_size = sizeof(panto_diagnostic_t)`.
+ */
+PANTO_API panto_status_t panto_doc_parse_diagnostic_at(const panto_doc_t *doc,
+                                                       size_t idx,
+                                                       panto_diagnostic_t *out);
 
 /* ========================================================================= *
  *  Entity Tree Inspection & Mutation                                        *

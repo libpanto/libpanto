@@ -5,6 +5,7 @@ const types = @import("abi_types.zig");
 const alloclib = @import("allocator.zig");
 const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
+const parserlib = @import("parser.zig");
 const serializerlib = @import("serializer.zig");
 const writerlib = @import("writer.zig");
 
@@ -12,8 +13,14 @@ pub const PantoStatus = types.PantoStatus;
 pub const PantoCTE = types.PantoCTE;
 pub const PantoPartKind = types.PantoPartKind;
 pub const PantoLineEnding = types.PantoLineEnding;
+pub const PantoParseMode = types.PantoParseMode;
+pub const PantoDiagSeverity = types.PantoDiagSeverity;
+pub const PantoDiagCode = types.PantoDiagCode;
+pub const PantoParseFlags = types.PantoParseFlags;
+pub const PantoParseOptions = types.PantoParseOptions;
 pub const PantoWriteFlags = types.PantoWriteFlags;
 pub const PantoWriteOptions = types.PantoWriteOptions;
+pub const PantoDiagnostic = types.PantoDiagnostic;
 pub const PantoDoc = types.PantoDoc;
 pub const PantoPart = types.PantoPart;
 pub const PantoHeader = types.PantoHeader;
@@ -65,6 +72,22 @@ export fn panto_status_string(code: PantoStatus) [*:0]const u8 {
         .err_encoding_violation => "Content-Transfer-Encoding violation",
         .err_io => "I/O callback error",
         _ => "unknown status",
+    };
+}
+
+export fn panto_parse_options_init(opts: ?*PantoParseOptions) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoParseOptions),
+        .allocator = null,
+        .mode = .lenient,
+        .flags = PantoParseFlags.none,
+        .max_depth = 64,
+        .max_parts = 10_000,
+        .max_headers_per_part = 1_000,
+        .max_header_bytes = 1024 * 1024,
+        .max_line_bytes = 0,
+        .max_total_bytes = 256 * 1024 * 1024,
     };
 }
 
@@ -177,9 +200,128 @@ export fn panto_doc_new(
     return .ok;
 }
 
+export fn panto_parse_bytes(
+    input: PantoSlice,
+    opts: ?*const PantoParseOptions,
+    out_doc: ?*?*PantoDoc,
+    err: ?*PantoError,
+) PantoStatus {
+    return parseBytesImpl(input, opts, false, out_doc, err);
+}
+
+export fn panto_parse_bytes_borrowed(
+    input: PantoSlice,
+    opts: ?*const PantoParseOptions,
+    out_doc: ?*?*PantoDoc,
+    err: ?*PantoError,
+) PantoStatus {
+    return parseBytesImpl(input, opts, true, out_doc, err);
+}
+
+fn parseBytesImpl(
+    input: PantoSlice,
+    opts: ?*const PantoParseOptions,
+    borrow: bool,
+    out_doc: ?*?*PantoDoc,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_doc orelse {
+        return setError(err, .err_invalid_arg, "out_doc is null");
+    };
+    out.* = null;
+
+    const bytes = input.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "input.ptr is null with non-zero len");
+    };
+
+    const parsed_opts = parseParseOptions(opts) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid parse options struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid parse options"),
+    };
+    const raw_allocator = if (opts) |o| o.allocator else null;
+
+    var detail: parserlib.ErrorDetail = .{
+        .byte_offset = std.math.maxInt(usize),
+        .line = 0,
+        .column = 0,
+        .message = "",
+    };
+    const doc = parserlib.parseWithDetail(bytes, parsed_opts, borrow, raw_allocator, &detail) catch |e| {
+        return mapParserError(err, e, detail);
+    };
+    out.* = doc.toOpaque();
+    return .ok;
+}
+
+fn parseParseOptions(opts: ?*const PantoParseOptions) error{ AbiMismatch, InvalidArgument }!parserlib.Options {
+    const o = opts orelse return .{};
+    if (o.struct_size != @sizeOf(PantoParseOptions)) {
+        return error.AbiMismatch;
+    }
+
+    switch (o.mode) {
+        .lenient, .strict => {},
+        _ => return error.InvalidArgument,
+    }
+
+    const known_flags: u32 = PantoParseFlags.recursive_message |
+        PantoParseFlags.allow_bare_lf |
+        PantoParseFlags.allow_missing_close_boundary;
+    if ((o.flags & ~known_flags) != 0) {
+        return error.InvalidArgument;
+    }
+
+    return .{
+        .mode = o.mode,
+        .recursive_message = (o.flags & PantoParseFlags.recursive_message) != 0,
+        .allow_bare_lf = (o.flags & PantoParseFlags.allow_bare_lf) != 0,
+        .allow_missing_close_boundary = (o.flags & PantoParseFlags.allow_missing_close_boundary) != 0,
+        .max_depth = if (o.max_depth > 0) o.max_depth else 64,
+        .max_parts = if (o.max_parts > 0) o.max_parts else 10_000,
+        .max_headers_per_part = if (o.max_headers_per_part > 0) o.max_headers_per_part else 1_000,
+        .max_header_bytes = if (o.max_header_bytes > 0) o.max_header_bytes else 1024 * 1024,
+        .max_line_bytes = o.max_line_bytes,
+        .max_total_bytes = if (o.max_total_bytes > 0) o.max_total_bytes else 256 * 1024 * 1024,
+    };
+}
+
+fn mapParserError(err: ?*PantoError, e: parserlib.Error, detail: parserlib.ErrorDetail) PantoStatus {
+    const code: PantoStatus = switch (e) {
+        error.AbiMismatch => .err_abi_mismatch,
+        error.InvalidArgument => .err_invalid_arg,
+        error.InvalidSyntax => .err_syntax,
+        error.LimitExceeded => .err_limit_exceeded,
+        error.OutOfMemory => .err_oom,
+    };
+    const msg = if (detail.message.len > 0) detail.message else switch (e) {
+        error.AbiMismatch => "ABI mismatch",
+        error.InvalidArgument => "invalid argument",
+        error.InvalidSyntax => "MIME syntax error",
+        error.LimitExceeded => "configured parse limit exceeded",
+        error.OutOfMemory => "out of memory",
+    };
+    _ = setError(err, code, msg);
+    if (err) |er| {
+        if (er.struct_size == @sizeOf(PantoError)) {
+            er.byte_offset = detail.byte_offset;
+            er.line = detail.line;
+            er.column = detail.column;
+        }
+    }
+    return code;
+}
+
 export fn panto_doc_destroy(doc: ?*PantoDoc) void {
     const raw = doc orelse return;
     doclib.Document.fromOpaque(raw).destroy();
+}
+
+export fn panto_doc_source_bytes(doc: ?*const PantoDoc) PantoSlice {
+    const raw = doc orelse return PantoSlice.empty;
+    return PantoSlice.fromSlice(doclib.Document.fromOpaqueConst(raw).source);
 }
 
 export fn panto_doc_root(doc: ?*PantoDoc) ?*PantoPart {
@@ -222,6 +364,43 @@ export fn panto_doc_set_root(
     } else {
         old_root.markDestroyedSubtree();
     }
+    return .ok;
+}
+
+// ========================================================================= //
+//  Diagnostics                                                              //
+// ========================================================================= //
+
+export fn panto_doc_parse_diagnostic_count(doc: ?*const PantoDoc) usize {
+    const raw = doc orelse return 0;
+    return doclib.Document.fromOpaqueConst(raw).diagnostics.items.len;
+}
+
+export fn panto_doc_parse_diagnostic_at(
+    doc: ?*const PantoDoc,
+    idx: usize,
+    out: ?*PantoDiagnostic,
+) PantoStatus {
+    const d_raw = doc orelse return .err_invalid_arg;
+    const o = out orelse return .err_invalid_arg;
+    if (o.struct_size != @sizeOf(PantoDiagnostic)) {
+        return .err_abi_mismatch;
+    }
+
+    const items = doclib.Document.fromOpaqueConst(d_raw).diagnostics.items;
+    if (idx >= items.len) {
+        return .err_out_of_range;
+    }
+
+    const diag = items[idx];
+    o.* = .{
+        .struct_size = @sizeOf(PantoDiagnostic),
+        .code = diag.code,
+        .severity = diag.severity,
+        .span = diag.span,
+        .message = PantoSlice.fromSlice(diag.message),
+        .part = if (diag.part) |p| p.toOpaqueConst() else null,
+    };
     return .ok;
 }
 
@@ -1731,10 +1910,111 @@ test "C ABI serialization: panto_doc_write, panto_doc_write_to_bytes, panto_part
     try std.testing.expectEqual(mock.allocs, mock.frees);
 }
 
+test "C ABI parsing: panto_parse_bytes, borrowed, source_bytes, diagnostics, error locations, and adversarial inputs" {
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    var opts: PantoParseOptions = undefined;
+    panto_parse_options_init(null); // null-safe no-op
+    panto_parse_options_init(&opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoParseOptions)), opts.struct_size);
+    try std.testing.expectEqual(PantoParseMode.lenient, opts.mode);
+    try std.testing.expectEqual(@as(u32, 64), opts.max_depth);
+
+    // 1. Copy parse + lossless round-trip + source_bytes
+    const raw =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/mixed; boundary=\"b1\"\r\n" ++
+        "\r\n" ++
+        "--b1\r\n" ++
+        "x-orig:   keep-spaces\r\n" ++
+        "\r\n" ++
+        "hello\r\n" ++
+        "--b1--";
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_parse_bytes(PantoSlice.fromSlice(raw), &opts, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const src = panto_doc_source_bytes(doc);
+    try std.testing.expectEqualStrings(raw, src.toSlice().?);
+    try std.testing.expect(src.ptr.? != raw.ptr); // owned copy
+    try std.testing.expectEqual(@as(usize, 0), panto_doc_parse_diagnostic_count(doc));
+
+    var wire: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_write_to_bytes(doc, null, null, &wire, &err));
+    defer panto_bytes_free(null, wire);
+    try std.testing.expectEqualStrings(raw, wire.ptr.?[0..wire.len]);
+
+    // 2. Borrowed parse (zero-copy pointer identity)
+    var borrowed_doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_parse_bytes_borrowed(PantoSlice.fromSlice(raw), null, &borrowed_doc, &err));
+    defer panto_doc_destroy(borrowed_doc);
+    try std.testing.expectEqual(raw.ptr, panto_doc_source_bytes(borrowed_doc).ptr.?);
+
+    // 3. Lenient diagnostics inspection + ABI mismatch + out_of_range
+    const bad_lenient = "bad header\r\nSubject: ok\n\nbody";
+    var diag_doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_parse_bytes_borrowed(PantoSlice.fromSlice(bad_lenient), &opts, &diag_doc, &err));
+    defer panto_doc_destroy(diag_doc);
+
+    const dcount = panto_doc_parse_diagnostic_count(diag_doc);
+    try std.testing.expect(dcount >= 2);
+
+    var diag: PantoDiagnostic = undefined;
+    diag.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_doc_parse_diagnostic_at(diag_doc, 0, &diag));
+
+    diag.struct_size = @sizeOf(PantoDiagnostic);
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_parse_diagnostic_at(diag_doc, 0, &diag));
+    try std.testing.expectEqual(PantoDiagCode.malformed_header, diag.code);
+    try std.testing.expectEqual(PantoDiagSeverity.warning, diag.severity);
+    try std.testing.expect(diag.message.len > 0);
+    try std.testing.expect(diag.part != null);
+    try std.testing.expectEqual(PantoStatus.err_out_of_range, panto_doc_parse_diagnostic_at(diag_doc, dcount, &diag));
+
+    // 4. Strict error populates line/column/byte_offset in panto_error_t
+    opts.mode = .strict;
+    var strict_doc: ?*PantoDoc = null;
+    const strict_bad = "Subject: ok\r\nbad header line\r\n\r\n";
+    try std.testing.expectEqual(PantoStatus.err_syntax, panto_parse_bytes_borrowed(PantoSlice.fromSlice(strict_bad), &opts, &strict_doc, &err));
+    try std.testing.expect(strict_doc == null);
+    try std.testing.expectEqual(@as(usize, 13), err.byte_offset);
+    try std.testing.expectEqual(@as(u32, 2), err.line);
+    try std.testing.expectEqual(@as(u32, 1), err.column);
+
+    // 5. Bad opts.struct_size -> err_abi_mismatch
+    var bad_opts = opts;
+    bad_opts.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_parse_bytes_borrowed(PantoSlice.fromSlice(raw), &bad_opts, &strict_doc, &err));
+
+    // 6. Adversarial / malformed inputs never crash or leak in lenient mode
+    opts.mode = .lenient;
+    const adversarial = [_][]const u8{
+        "",
+        "\r\n",
+        "\n\n\n",
+        "\x00\x00\x00:\x00\r\n\r\n\x00",
+        "   folded-at-start\r\n:\r\n:empty-name\r\n\r\n",
+        "Content-Type: multipart/mixed; boundary=\"x\"\r\n\r\n--x\r\n--x\r\n--x--",
+        "Content-Type: multipart/mixed; boundary=\"\"\r\n\r\n--",
+        "Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n",
+        "\xff\xfe\xfd\x0d\x0a\x0d\x0d\x0a--boundary",
+    };
+    for (adversarial) |sample| {
+        var adv_doc: ?*PantoDoc = null;
+        const st = panto_parse_bytes(PantoSlice.fromSlice(sample), &opts, &adv_doc, &err);
+        if (st == .ok) {
+            panto_doc_destroy(adv_doc);
+        }
+    }
+}
+
 test {
     _ = @import("allocator.zig");
     _ = @import("doc.zig");
     _ = @import("headers.zig");
+    _ = @import("parser.zig");
     _ = @import("serializer.zig");
     _ = @import("writer.zig");
     _ = @import("cte.zig");
