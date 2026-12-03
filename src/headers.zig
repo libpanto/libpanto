@@ -26,9 +26,10 @@ pub const Header = struct {
 
     pub fn validateValue(value: []const u8) Error!void {
         var i: usize = 0;
+        var has_non_ascii = false;
         while (i < value.len) {
             const c = value[i];
-            // \r\n must be folllowed by whitespace (folding long values)
+            // \r\n must be followed by whitespace (RFC 5322 Section 2.2.3 folding)
             if (c == '\r' and i + 1 < value.len and value[i + 1] == '\n') {
                 if (i + 2 >= value.len or (value[i + 2] != ' ' and value[i + 2] != '\t')) {
                     return Error.InvalidHeader;
@@ -37,12 +38,23 @@ pub const Header = struct {
                 continue;
             }
 
-            // otherwise no bare \r\n are allowed.
-            if (c == '\r' or c == '\n' or c == 0) {
+            if (c >= 0x80) {
+                has_non_ascii = true;
+                i += 1;
+                continue;
+            }
+
+            // RFC 5322 Section 2.2: only HTAB (9) and SP..~ (32..126) are valid ASCII field-body bytes.
+            if (c != '\t' and (c < 32 or c == 127)) {
                 return Error.InvalidHeader;
             }
 
             i += 1;
+        }
+
+        // RFC 6532 Section 3.1: non-ASCII header octets must form valid UTF-8.
+        if (has_non_ascii and !std.unicode.utf8ValidateSlice(value)) {
+            return Error.InvalidHeader;
         }
     }
 
@@ -341,9 +353,15 @@ test "Header.validateValue allows valid folding and blocks header injection" {
     try Header.validateValue("");
     try Header.validateValue("text/plain; charset=utf-8");
     try Header.validateValue("text/html;\r\n charset=\"utf-8\"\r\n\tboundary=\"abc\"");
-    try Header.validateValue("caf\xc3\xa9"); // RFC 6532 UTF-8 bytes allowed
+    try Header.validateValue("caf\xc3\xa9 \xf0\x9f\x93\xa7"); // RFC 6532 valid UTF-8 allowed
 
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("null\x00byte"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValue("ctrl\x07bell"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValue("esc\x1bseq"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValue("del\x7fchar"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValue("bad\xffutf8"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValue("overlong\xc0\xaf"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValue("truncated\xe2\x82"));
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("bare\rcr"));
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("bare\nlf"));
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("trailing\r\n"));
