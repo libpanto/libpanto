@@ -219,7 +219,7 @@ pub const Serializer = struct {
         return Error.BoundaryCollision;
     }
 
-    fn boundaryCollides(part: *const doclib.Part, opts: Options, boundary: []const u8) Error!bool {
+    pub fn boundaryCollides(part: *const doclib.Part, opts: Options, boundary: []const u8) Error!bool {
         if (boundary.len == 0 or boundary.len > 70) {
             return Error.InvalidSyntax;
         }

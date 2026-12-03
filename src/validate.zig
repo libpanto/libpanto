@@ -1,0 +1,472 @@
+const std = @import("std");
+const abi_types = @import("abi_types.zig");
+const ctelib = @import("cte.zig");
+const doclib = @import("doc.zig");
+const headerlib = @import("headers.zig");
+const serializerlib = @import("serializer.zig");
+const writerlib = @import("writer.zig");
+
+pub const Result = struct {
+    status: abi_types.PantoStatus = .ok,
+    message: []const u8 = "",
+};
+
+pub fn validateDoc(
+    doc: *const doclib.Document,
+    cb: abi_types.PantoDiagCallback,
+    ctx: ?*anyopaque,
+) Result {
+    var v = Validator{
+        .cb = cb,
+        .ctx = ctx,
+    };
+
+    // RFC 2045 §4: root MIME entity should include MIME-Version.
+    if (doc.root.findHeader("MIME-Version", 0) == null) {
+        v.emit(
+            .missing_mime_version,
+            .warning,
+            doc.root.header_span,
+            "root entity missing MIME-Version header",
+            doc.root,
+            .ok,
+        );
+    }
+
+    v.validatePart(doc.root);
+    return .{
+        .status = v.first_error,
+        .message = v.first_error_msg,
+    };
+}
+
+const Validator = struct {
+    cb: abi_types.PantoDiagCallback,
+    ctx: ?*anyopaque,
+    stopped: bool = false,
+    first_error: abi_types.PantoStatus = .ok,
+    first_error_msg: []const u8 = "",
+
+    fn emit(
+        self: *Validator,
+        code: abi_types.PantoDiagCode,
+        severity: abi_types.PantoDiagSeverity,
+        span: abi_types.PantoSpan,
+        message: []const u8,
+        part: ?*const doclib.Part,
+        err_status: abi_types.PantoStatus,
+    ) void {
+        if (self.stopped) {
+            return;
+        }
+
+        if (severity == .err and self.first_error == .ok) {
+            self.first_error = if (err_status == .ok) .err_syntax else err_status;
+            self.first_error_msg = message;
+        }
+
+        if (self.cb) |callback| {
+            const diag = abi_types.PantoDiagnostic{
+                .struct_size = @sizeOf(abi_types.PantoDiagnostic),
+                .code = code,
+                .severity = severity,
+                .span = span,
+                .message = abi_types.PantoSlice.fromSlice(message),
+                .part = if (part) |p| p.toOpaqueConst() else null,
+            };
+            if (!callback(self.ctx, &diag)) {
+                self.stopped = true;
+            }
+        }
+    }
+
+    fn validatePart(self: *Validator, part: *const doclib.Part) void {
+        if (self.stopped) {
+            return;
+        }
+
+        if (part.destroyed) {
+            self.emit(
+                .none,
+                .err,
+                part.raw_span,
+                "entity is destroyed",
+                part,
+                .err_invalid_state,
+            );
+            return;
+        }
+
+        // Validate headers
+        for (part.headers.items) |h| {
+            if (self.stopped) {
+                return;
+            }
+            if (headerlib.Header.validateName(h.name)) |_| {} else |_| {
+                self.emit(
+                    .malformed_header,
+                    .err,
+                    h.span,
+                    "invalid header field name",
+                    part,
+                    .err_invalid_header,
+                );
+            }
+            if (headerlib.Header.validateValue(h.raw_value)) |_| {} else |_| {
+                self.emit(
+                    .malformed_header,
+                    .err,
+                    h.span,
+                    "invalid header field value",
+                    part,
+                    .err_invalid_header,
+                );
+            }
+        }
+
+        const cte = part.cte();
+        if (cte == .cte_unknown) {
+            self.emit(
+                .unknown_cte,
+                .warning,
+                part.header_span,
+                "unknown Content-Transfer-Encoding token",
+                part,
+                .ok,
+            );
+        }
+
+        // RFC 2045 §6.4: composite types cannot use base64 or quoted-printable.
+        if (part.kind == .multipart or part.kind == .message) {
+            if (cte == .cte_base64 or cte == .cte_quoted_printable) {
+                self.emit(
+                    .illegal_composite_cte,
+                    .err,
+                    part.header_span,
+                    "composite entity cannot use base64 or quoted-printable CTE",
+                    part,
+                    .err_encoding_violation,
+                );
+            }
+        }
+
+        switch (part.kind) {
+            .leaf => self.validateLeafBody(part, cte),
+            .message => {
+                if (part.children.items.len > 1) {
+                    self.emit(
+                        .none,
+                        .err,
+                        part.raw_span,
+                        "message entity has more than one child",
+                        part,
+                        .err_invalid_state,
+                    );
+                } else if (part.children.items.len == 1) {
+                    self.validatePart(part.children.items[0]);
+                }
+            },
+            .multipart => self.validateMultipart(part),
+            _ => {
+                self.emit(
+                    .none,
+                    .err,
+                    part.raw_span,
+                    "invalid entity kind",
+                    part,
+                    .err_invalid_state,
+                );
+            },
+        }
+    }
+
+    fn validateLeafBody(self: *Validator, part: *const doclib.Part, cte: abi_types.PantoCTE) void {
+        var null_sink = NullSink{};
+        var nw = writerlib.Writer.init(null_sink.pantoWriter()) catch unreachable;
+
+        switch (part.body) {
+            .empty => {},
+            .raw => |bytes| {
+                switch (cte) {
+                    .cte_base64 => {
+                        ctelib.decode(.cte_base64, bytes, &nw) catch {
+                            self.emit(
+                                .invalid_base64,
+                                .err,
+                                part.body_span,
+                                "leaf body contains invalid base64 data",
+                                part,
+                                .err_syntax,
+                            );
+                        };
+                    },
+                    .cte_quoted_printable => {
+                        ctelib.decode(.cte_quoted_printable, bytes, &nw) catch {
+                            self.emit(
+                                .invalid_quoted_printable,
+                                .err,
+                                part.body_span,
+                                "leaf body contains invalid quoted-printable data",
+                                part,
+                                .err_syntax,
+                            );
+                        };
+                    },
+                    .cte_7bit => {
+                        ctelib.encode(.cte_7bit, bytes, &nw) catch {
+                            const code: abi_types.PantoDiagCode = if (hasLineExceeding(bytes, 998)) .line_too_long else .none;
+                            self.emit(
+                                code,
+                                .err,
+                                part.body_span,
+                                "leaf body violates 7bit CTE constraints",
+                                part,
+                                .err_encoding_violation,
+                            );
+                        };
+                    },
+                    else => {},
+                }
+            },
+            .decoded => |bytes| {
+                ctelib.encode(cte, bytes, &nw) catch {
+                    const code: abi_types.PantoDiagCode = if (hasLineExceeding(bytes, 998)) .line_too_long else .none;
+                    self.emit(
+                        code,
+                        .err,
+                        part.body_span,
+                        "leaf body cannot be encoded with configured CTE",
+                        part,
+                        .err_encoding_violation,
+                    );
+                };
+            },
+        }
+    }
+
+    fn validateMultipart(self: *Validator, part: *const doclib.Part) void {
+        // RFC 2387: multipart/related should specify a `type` parameter.
+        if (part.findHeader("Content-Type", 0)) |ct_idx| {
+            const ct = part.headers.items[ct_idx];
+            if (isMultipartRelated(ct.value) and !hasParam(ct.value, "type")) {
+                self.emit(
+                    .missing_related_type,
+                    .warning,
+                    ct.span,
+                    "multipart/related missing required type parameter (RFC 2387)",
+                    part,
+                    .ok,
+                );
+            }
+        }
+
+        // Check for duplicate Content-ID among direct children (zero-allocation).
+        const children = part.children.items;
+        var i: usize = 0;
+        while (i < children.len and !self.stopped) : (i += 1) {
+            const cid_i = getContentId(children[i]) orelse continue;
+            var j: usize = 0;
+            while (j < i) : (j += 1) {
+                const cid_j = getContentId(children[j]) orelse continue;
+                if (std.mem.eql(u8, cid_i, cid_j)) {
+                    self.emit(
+                        .duplicate_content_id,
+                        .warning,
+                        children[i].header_span,
+                        "duplicate Content-ID among multipart children",
+                        children[i],
+                        .ok,
+                    );
+                    break;
+                }
+            }
+        }
+
+        // Check explicit boundary collision against preamble and children.
+        if (part.boundary.len > 0 and !self.stopped) {
+            const collides = serializerlib.Serializer.boundaryCollides(part, .{}, part.boundary) catch false;
+            if (collides) {
+                self.emit(
+                    .boundary_collision,
+                    .err,
+                    part.raw_span,
+                    "multipart boundary collides with preamble or child content",
+                    part,
+                    .err_boundary_collision,
+                );
+            }
+        }
+
+        for (children) |child| {
+            if (self.stopped) {
+                return;
+            }
+            self.validatePart(child);
+        }
+    }
+};
+
+const NullSink = struct {
+    fn writeCb(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_types.PantoStatus {
+        return .ok;
+    }
+
+    fn pantoWriter(self: *@This()) abi_types.PantoWriter {
+        return .{
+            .struct_size = @sizeOf(abi_types.PantoWriter),
+            .ctx = self,
+            .write = &writeCb,
+        };
+    }
+};
+
+fn getContentId(part: *const doclib.Part) ?[]const u8 {
+    const idx = part.findHeader("Content-ID", 0) orelse return null;
+    const trimmed = std.mem.trim(u8, part.headers.items[idx].value, " \t\r\n");
+    return if (trimmed.len == 0) null else trimmed;
+}
+
+fn isMultipartRelated(ct_value: []const u8) bool {
+    const semi = std.mem.findScalar(u8, ct_value, ';') orelse ct_value.len;
+    const media = std.mem.trim(u8, ct_value[0..semi], " \t\r\n");
+    return std.ascii.eqlIgnoreCase(media, "multipart/related");
+}
+
+fn isParamWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn hasParam(value: []const u8, target_name: []const u8) bool {
+    var i: usize = 0;
+    var in_quotes = false;
+
+    while (i < value.len) {
+        if (in_quotes) {
+            if (value[i] == '\\' and i + 1 < value.len) {
+                i += 2;
+                continue;
+            }
+            if (value[i] == '"') {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (value[i] == '"') {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if (value[i] != ';') {
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+        while (i < value.len and isParamWs(value[i])) {
+            i += 1;
+        }
+        const name_start = i;
+        while (i < value.len and value[i] != '=' and value[i] != ';' and !isParamWs(value[i])) {
+            i += 1;
+        }
+        const param_name = value[name_start..i];
+        while (i < value.len and isParamWs(value[i])) {
+            i += 1;
+        }
+        if (i < value.len and value[i] == '=' and std.ascii.eqlIgnoreCase(param_name, target_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hasLineExceeding(bytes: []const u8, limit: usize) bool {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const lf = std.mem.findScalarPos(u8, bytes, pos, '\n') orelse bytes.len;
+        const line_end = if (lf > pos and lf < bytes.len and bytes[lf - 1] == '\r') lf - 1 else lf;
+        if (line_end - pos > limit) {
+            return true;
+        }
+        pos = if (lf < bytes.len) lf + 1 else bytes.len;
+    }
+    return false;
+}
+
+test "validateDoc reports warnings and errors without mutating doc and supports early stop" {
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+
+    // Missing MIME-Version (warning), multipart/related missing type= (warning),
+    // illegal composite CTE base64 (error), duplicate Content-ID (warning),
+    // invalid base64 leaf (error), and boundary collision (error).
+    try doc.root.addHeader("Content-Type", "multipart/related; boundary=\"b1\"");
+    try doc.root.addHeader("Content-Transfer-Encoding", "base64");
+    try doc.root.setBoundary("b1");
+
+    const p1 = try doc.createPart(.leaf);
+    try p1.addHeader("Content-ID", "<dup@example.com>");
+    try p1.setBodyRaw("!!!not-valid-base64!!!", .cte_base64);
+    try doc.root.insertChild(0, p1);
+
+    const p2 = try doc.createPart(.leaf);
+    try p2.addHeader("Content-ID", "<dup@example.com>");
+    try p2.setBodyRaw("contains --b1 collision", .cte_7bit);
+    try doc.root.insertChild(1, p2);
+
+    const Collector = struct {
+        codes: [16]abi_types.PantoDiagCode = @splat(.none),
+        count: usize = 0,
+        stop_after: usize = 16,
+
+        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count < self.codes.len) {
+                self.codes[self.count] = diag.code;
+            }
+            self.count += 1;
+            return self.count < self.stop_after;
+        }
+
+        fn contains(self: *const @This(), code: abi_types.PantoDiagCode) bool {
+            for (self.codes[0..@min(self.count, self.codes.len)]) |c| {
+                if (c == code) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    // Full validation collects all warnings & errors
+    var full = Collector{};
+    const res_full = validateDoc(doc, &Collector.cb, &full);
+    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, res_full.status);
+    try std.testing.expect(full.contains(.missing_mime_version));
+    try std.testing.expect(full.contains(.illegal_composite_cte));
+    try std.testing.expect(full.contains(.missing_related_type));
+    try std.testing.expect(full.contains(.duplicate_content_id));
+    try std.testing.expect(full.contains(.boundary_collision));
+    try std.testing.expect(full.contains(.invalid_base64));
+
+    // Early stop when callback returns false after 2 diagnostics
+    var early = Collector{ .stop_after = 2 };
+    _ = validateDoc(doc, &Collector.cb, &early);
+    try std.testing.expectEqual(@as(usize, 2), early.count);
+
+    // Null callback still returns first error status
+    const res_null = validateDoc(doc, null, null);
+    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, res_null.status);
+}
+
+test "validateDoc returns ok for a clean RFC-compliant document" {
+    const doc = try doclib.Document.create(null, .leaf);
+    defer doc.destroy();
+    try doc.root.addHeader("MIME-Version", "1.0");
+    try doc.root.addHeader("Content-Type", "text/plain");
+    try doc.root.setBodyRaw("YWJj", .cte_base64);
+
+    const res = validateDoc(doc, null, null);
+    try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+}

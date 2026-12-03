@@ -305,6 +305,12 @@ typedef struct {
     const panto_part_t   *part;        /* affected entity, or NULL if document-level */
 } panto_diagnostic_t;
 
+/**
+ * Callback invoked by panto_doc_validate() for each diagnostic found.
+ * Return false to stop validation early, true to continue.
+ */
+typedef bool (*panto_diag_callback_t)(void *ctx, const panto_diagnostic_t *diag);
+
 /* ========================================================================= *
  *  Initialization & Utility Helpers                                         *
  * ========================================================================= */
@@ -408,6 +414,18 @@ PANTO_API size_t panto_doc_parse_diagnostic_count(const panto_doc_t *doc);
 PANTO_API panto_status_t panto_doc_parse_diagnostic_at(const panto_doc_t *doc,
                                                        size_t idx,
                                                        panto_diagnostic_t *out);
+
+/**
+ * Validate the current state of `doc` against MIME RFC rules without mutating
+ * `doc` (safe for concurrent reads).
+ * Invokes `cb(ctx, &diag)` for each issue discovered. `cb` may be NULL if the
+ * caller only wants the return status (PANTO_OK if no ERROR-severity issues,
+ * otherwise the first error status).
+ */
+PANTO_API panto_status_t panto_doc_validate(const panto_doc_t *doc,
+                                            panto_diag_callback_t cb,
+                                            void *ctx,
+                                            panto_error_t *err);
 
 /* ========================================================================= *
  *  Entity Tree Inspection & Mutation                                        *

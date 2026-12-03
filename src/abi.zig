@@ -7,6 +7,7 @@ const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
 const parserlib = @import("parser.zig");
 const serializerlib = @import("serializer.zig");
+const validatelib = @import("validate.zig");
 const writerlib = @import("writer.zig");
 
 pub const PantoStatus = types.PantoStatus;
@@ -21,6 +22,7 @@ pub const PantoParseOptions = types.PantoParseOptions;
 pub const PantoWriteFlags = types.PantoWriteFlags;
 pub const PantoWriteOptions = types.PantoWriteOptions;
 pub const PantoDiagnostic = types.PantoDiagnostic;
+pub const PantoDiagCallback = types.PantoDiagCallback;
 pub const PantoDoc = types.PantoDoc;
 pub const PantoPart = types.PantoPart;
 pub const PantoHeader = types.PantoHeader;
@@ -401,6 +403,26 @@ export fn panto_doc_parse_diagnostic_at(
         .message = PantoSlice.fromSlice(diag.message),
         .part = if (diag.part) |p| p.toOpaqueConst() else null,
     };
+    return .ok;
+}
+
+export fn panto_doc_validate(
+    doc: ?*const PantoDoc,
+    cb: PantoDiagCallback,
+    ctx: ?*anyopaque,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+
+    const res = validatelib.validateDoc(doclib.Document.fromOpaqueConst(d_raw), cb, ctx);
+    if (res.status != .ok) {
+        return setError(err, res.status, res.message);
+    }
     return .ok;
 }
 
@@ -2010,12 +2032,51 @@ test "C ABI parsing: panto_parse_bytes, borrowed, source_bytes, diagnostics, err
     }
 }
 
+test "C ABI validation: panto_doc_validate" {
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_doc_validate(null, null, null, &err));
+
+    const msg =
+        "Content-Type: text/plain\r\n" ++
+        "Content-Transfer-Encoding: quoted-printable\r\n" ++
+        "\r\n" ++
+        "=ZZ";
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_parse_bytes_borrowed(PantoSlice.fromSlice(msg), null, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const State = struct {
+        saw_missing_mime: bool = false,
+        saw_invalid_qp: bool = false,
+
+        fn onDiag(ctx: ?*anyopaque, diag: *const PantoDiagnostic) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (diag.code == .missing_mime_version) {
+                self.saw_missing_mime = true;
+            }
+            if (diag.code == .invalid_quoted_printable) {
+                self.saw_invalid_qp = true;
+            }
+            return true;
+        }
+    };
+
+    var st = State{};
+    try std.testing.expectEqual(PantoStatus.err_syntax, panto_doc_validate(doc, &State.onDiag, &st, &err));
+    try std.testing.expect(st.saw_missing_mime);
+    try std.testing.expect(st.saw_invalid_qp);
+}
+
 test {
     _ = @import("allocator.zig");
     _ = @import("doc.zig");
     _ = @import("headers.zig");
     _ = @import("parser.zig");
     _ = @import("serializer.zig");
+    _ = @import("validate.zig");
     _ = @import("writer.zig");
     _ = @import("cte.zig");
 }

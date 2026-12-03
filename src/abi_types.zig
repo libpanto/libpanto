@@ -117,6 +117,8 @@ pub const PantoDiagnostic = extern struct {
     part: ?*const PantoPart,
 };
 
+pub const PantoDiagCallback = ?*const fn (ctx: ?*anyopaque, diag: *const PantoDiagnostic) callconv(.c) bool;
+
 pub const PantoDoc = opaque {};
 
 pub const PantoPart = opaque {};

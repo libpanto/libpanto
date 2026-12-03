@@ -211,4 +211,7 @@ test "C ABI: parse mode, diag enums, parse flags, panto_parse_options_t, and pan
     try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "span"), @offsetOf(abi.PantoDiagnostic, "span"));
     try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "message"), @offsetOf(abi.PantoDiagnostic, "message"));
     try std.testing.expectEqual(@offsetOf(c.panto_diagnostic_t, "part"), @offsetOf(abi.PantoDiagnostic, "part"));
+
+    try std.testing.expectEqual(@sizeOf(c.panto_diag_callback_t), @sizeOf(abi.PantoDiagCallback));
+    try std.testing.expectEqual(@alignOf(c.panto_diag_callback_t), @alignOf(abi.PantoDiagCallback));
 }
