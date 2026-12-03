@@ -177,6 +177,19 @@ pub const Parser = struct {
                     continue;
                 }
 
+                if (headerlib.Header.validateValue(line.content)) |_| {} else |_| {
+                    if (self.opts.mode == .strict) {
+                        return self.fail(Error.InvalidSyntax, line_span.offset, "invalid folded header continuation value");
+                    }
+                    self.doc.addDiagnostic(.{
+                        .code = .malformed_header,
+                        .severity = .warning,
+                        .span = line_span,
+                        .message = "invalid folded header continuation value",
+                        .part = part,
+                    }) catch return Error.OutOfMemory;
+                }
+
                 const prev = &part.headers.items[part.headers.items.len - 1];
                 prev.raw_value = bytes[last_header_val_start .. line.start + line.content.len];
                 prev.span.len = (base_offset + line.next_pos) - prev.span.offset;
@@ -263,37 +276,58 @@ pub const Parser = struct {
 
         if (part.findHeader("Content-Type", 0)) |ct_idx| {
             const ct_header = part.headers.items[ct_idx];
-            const media_type = extractMediaType(ct_header.value);
+            if (headerlib.Header.parseMediaType(ct_header.value)) |mt| {
+                if (std.ascii.eqlIgnoreCase(mt.typ, "multipart")) {
+                    const param_opt = headerlib.Header.findParam(ct_header.value, "boundary");
+                    const bad_boundary = param_opt == null or
+                        param_opt.?.value.len == 0 or
+                        param_opt.?.value.len > 70 or
+                        (self.opts.mode == .strict and param_opt.?.unterminated_quote);
 
-            if (isMultipartMediaType(media_type)) {
-                const boundary_opt = extractBoundaryParam(ct_header.value);
-                if (boundary_opt == null or boundary_opt.?.len == 0 or boundary_opt.?.len > 70) {
-                    if (self.opts.mode == .strict) {
-                        return Error.InvalidSyntax;
+                    if (bad_boundary) {
+                        if (self.opts.mode == .strict) {
+                            return self.fail(Error.InvalidSyntax, ct_header.span.offset, "multipart Content-Type missing valid boundary parameter");
+                        }
+                        self.doc.addDiagnostic(.{
+                            .code = .malformed_header,
+                            .severity = .warning,
+                            .span = ct_header.span,
+                            .message = "multipart Content-Type missing valid boundary parameter",
+                            .part = part,
+                        }) catch return Error.OutOfMemory;
+                    } else {
+                        try self.checkCompositeCte(part);
+                        part.kind = .multipart;
+                        part.boundary = param_opt.?.value;
+                        part.body = .empty;
+                        return self.parseMultipartBody(part, body_base_offset, body_slice, depth);
                     }
-                    self.doc.addDiagnostic(.{
-                        .code = .malformed_header,
-                        .severity = .warning,
-                        .span = ct_header.span,
-                        .message = "multipart Content-Type missing valid boundary parameter",
-                        .part = part,
-                    }) catch return Error.OutOfMemory;
-                } else {
+                } else if (std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "rfc822")) {
+                    // RFC 2045 §6.4 forbids base64/quoted-printable on message/rfc822.
                     try self.checkCompositeCte(part);
-                    part.kind = .multipart;
-                    part.boundary = boundary_opt.?;
-                    part.body = .empty;
-                    return self.parseMultipartBody(part, body_base_offset, body_slice, depth);
+                    if (self.opts.recursive_message) {
+                        part.kind = .message;
+                        part.body = .empty;
+                        if (body_slice.len > 0) {
+                            const child = try self.attachParsedChild(part);
+                            try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
+                        }
+                        return;
+                    }
+                } else if (std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "global")) {
+                    // RFC 6532 §3.5 & §3.7: message/global permits any CTE (including base64/quoted-printable).
+                    // Only recurse into unencoded (identity CTE) message/global payloads; keep encoded ones as .leaf.
+                    const cte = part.cte();
+                    if (self.opts.recursive_message and cte != .cte_base64 and cte != .cte_quoted_printable) {
+                        part.kind = .message;
+                        part.body = .empty;
+                        if (body_slice.len > 0) {
+                            const child = try self.attachParsedChild(part);
+                            try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
+                        }
+                        return;
+                    }
                 }
-            } else if (self.opts.recursive_message and isMessageMediaType(media_type)) {
-                try self.checkCompositeCte(part);
-                part.kind = .message;
-                part.body = .empty;
-                if (body_slice.len > 0) {
-                    const child = try self.attachParsedChild(part);
-                    try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
-                }
-                return;
             }
         }
 
@@ -308,7 +342,7 @@ pub const Parser = struct {
         depth: u32,
     ) Error!void {
         if (self.opts.max_depth > 0 and depth > self.opts.max_depth) {
-            return Error.LimitExceeded;
+            return self.fail(Error.LimitExceeded, body_base_offset, "max_depth limit exceeded");
         }
 
         const boundary = part.boundary;
@@ -428,25 +462,6 @@ pub const Parser = struct {
         return child;
     }
 
-    fn extractMediaType(value: []const u8) []const u8 {
-        const semi = std.mem.findScalar(u8, value, ';') orelse value.len;
-        return std.mem.trim(u8, value[0..semi], " \t\r\n");
-    }
-
-    fn isMultipartMediaType(media_type: []const u8) bool {
-        const prefix = "multipart/";
-        return media_type.len > prefix.len and std.ascii.startsWithIgnoreCase(media_type, prefix);
-    }
-
-    fn isMessageMediaType(media_type: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(media_type, "message/rfc822") or
-            std.ascii.eqlIgnoreCase(media_type, "message/global");
-    }
-
-    fn isParamWs(c: u8) bool {
-        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-    }
-
     fn isOnlyLinearWs(s: []const u8) bool {
         for (s) |c| {
             if (c != ' ' and c != '\t') {
@@ -454,87 +469,6 @@ pub const Parser = struct {
             }
         }
         return true;
-    }
-
-    fn extractBoundaryParam(value: []const u8) ?[]const u8 {
-        var i: usize = 0;
-        var in_quotes = false;
-
-        while (i < value.len) {
-            if (in_quotes) {
-                if (value[i] == '\\' and i + 1 < value.len) {
-                    i += 2;
-                    continue;
-                }
-                if (value[i] == '"') {
-                    in_quotes = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            if (value[i] == '"') {
-                in_quotes = true;
-                i += 1;
-                continue;
-            }
-
-            if (value[i] != ';') {
-                i += 1;
-                continue;
-            }
-
-            i += 1;
-            while (i < value.len and isParamWs(value[i])) {
-                i += 1;
-            }
-
-            const name_start = i;
-            while (i < value.len and value[i] != '=' and value[i] != ';' and !isParamWs(value[i])) {
-                i += 1;
-            }
-            const param_name = value[name_start..i];
-
-            while (i < value.len and isParamWs(value[i])) {
-                i += 1;
-            }
-            if (i >= value.len or value[i] != '=') {
-                continue;
-            }
-            i += 1;
-            while (i < value.len and isParamWs(value[i])) {
-                i += 1;
-            }
-
-            var val_start = i;
-            var val_end = i;
-            if (i < value.len and value[i] == '"') {
-                i += 1;
-                val_start = i;
-                while (i < value.len and value[i] != '"') {
-                    if (value[i] == '\\' and i + 1 < value.len) {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                }
-                val_end = i;
-                if (i < value.len and value[i] == '"') {
-                    i += 1;
-                }
-            } else {
-                val_start = i;
-                while (i < value.len and value[i] != ';' and !isParamWs(value[i])) {
-                    i += 1;
-                }
-                val_end = i;
-            }
-
-            if (std.ascii.eqlIgnoreCase(param_name, "boundary")) {
-                return value[val_start..val_end];
-            }
-        }
-        return null;
     }
 
     // Scans a single line starting at `pos` in `bytes`.
@@ -864,4 +798,86 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
         "Subject: TooDeep\r\n\r\nhi";
     try std.testing.expectError(Error.LimitExceeded, parse(deep_msg, .{ .recursive_message = true, .max_depth = 1 }, true, null));
     try std.testing.expectError(Error.LimitExceeded, parse(rfc822_msg, .{ .recursive_message = true, .max_parts = 1 }, true, null));
+}
+
+test "RFC regressions: message/global base64, comments in headers, folded NUL, and preamble blank line" {
+    const serializerlib = @import("serializer.zig");
+    const validatelib = @import("validate.zig");
+    const writerlib = @import("writer.zig");
+
+    // 1. RFC 6532 §3.5 & §3.7: message/global with base64 CTE is valid in strict mode,
+    // stays .leaf (not parsed as raw headers), and validates with zero errors.
+    const global_b64 =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: message/global (UTF-8)\r\n" ++
+        "Content-Transfer-Encoding: base64 (RFC 6532)\r\n" ++
+        "\r\n" ++
+        "U3ViamVjdDogY2Fmw6kNCg0KaGk=";
+    const doc_global = try parse(global_b64, .{ .mode = .strict, .recursive_message = true }, true, null);
+    defer doc_global.destroy();
+    try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc_global.root.kind);
+    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, doc_global.root.cte());
+    try std.testing.expectEqual(abi_types.PantoStatus.ok, validatelib.validateDoc(doc_global, null, null).status);
+
+    // message/rfc822 with base64 is still forbidden per RFC 2045 §6.4 even with recursive_message = false
+    const rfc822_b64 =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: message/rfc822\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "YWJj";
+    try std.testing.expectError(Error.InvalidSyntax, parse(rfc822_b64, .{ .mode = .strict, .recursive_message = false }, true, null));
+    const doc_822_lenient = try parse(rfc822_b64, .{ .mode = .lenient, .recursive_message = false }, true, null);
+    defer doc_822_lenient.destroy();
+    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validatelib.validateDoc(doc_822_lenient, null, null).status);
+
+    // 2. RFC 5322 §2.2: folded continuation line with NUL fails in strict mode, records diagnostic in lenient
+    const folded_nul = "Subject: line1\r\n bad\x00cont\r\n\r\nbody";
+    try std.testing.expectError(Error.InvalidSyntax, parse(folded_nul, .{ .mode = .strict }, true, null));
+    const doc_nul = try parse(folded_nul, .{ .mode = .lenient }, true, null);
+    defer doc_nul.destroy();
+    try std.testing.expect(doc_nul.diagnostics.items.len >= 1);
+    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_nul.diagnostics.items[0].code);
+
+    // 3. RFC 2045 §5.1 & RFC 2046 §5.1.1: comments in Content-Type + preamble blank line preserved on dirty write
+    const comment_mp =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/mixed (comment); (a; boundary=fake) boundary=real(end)\r\n" ++
+        "\r\n" ++
+        "Preamble line\r\n" ++
+        "\r\n" ++
+        "--real\r\n" ++
+        "Content-Transfer-Encoding: base64 (comment)\r\n" ++
+        "\r\n" ++
+        "YWJj\r\n" ++
+        "--real--";
+    const doc_mp = try parse(comment_mp, .{ .mode = .strict }, false, null);
+    defer doc_mp.destroy();
+    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc_mp.root.kind);
+    try std.testing.expectEqualStrings("real", doc_mp.root.boundary);
+    try std.testing.expectEqualStrings("Preamble line\r\n", doc_mp.root.preamble);
+    try std.testing.expectEqual(@as(usize, 1), doc_mp.root.children.items.len);
+    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, doc_mp.root.children.items[0].cte());
+
+    // Mutate root header -> dirty serialize must still keep the blank line after "Preamble line\r\n"
+    try doc_mp.root.addHeader("X-Test", "1");
+    const Sink = struct {
+        buf: [1024]u8 = @splat(0),
+        len: usize = 0,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+    };
+    var sink = Sink{};
+    var w = try writerlib.Writer.init(.{
+        .struct_size = @sizeOf(abi_types.PantoWriter),
+        .ctx = &sink,
+        .write = &Sink.writeCb,
+    });
+    try serializerlib.Serializer.writeDoc(doc_mp, .{}, &w);
+    try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Preamble line\r\n\r\n--real\r\n") != null);
 }

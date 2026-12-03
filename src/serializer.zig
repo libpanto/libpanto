@@ -170,11 +170,11 @@ pub const Serializer = struct {
             },
             .multipart => {
                 const eol = opts.eol();
+                // RFC 2046 §5.1.1: multipart-body := [preamble CRLF] dash-boundary ...
+                // The EOL preceding the first delimiter belongs to the delimiter, not preamble.
                 if (part.preamble.len > 0) {
                     try w.writeAll(part.preamble);
-                    if (!std.mem.endsWith(u8, part.preamble, "\n")) {
-                        try w.writeAll(eol);
-                    }
+                    try w.writeAll(eol);
                 }
 
                 for (part.children.items) |child| {
@@ -252,7 +252,7 @@ pub const Serializer = struct {
     fn contentTypeHasExactBoundary(part: *const doclib.Part, boundary: []const u8) bool {
         const idx = part.findHeader("Content-Type", 0) orelse return false;
         const h = part.headers.items[idx];
-        const range = findBoundaryParamRange(h.raw_value) orelse return false;
+        const range = headerslib.Header.findParam(h.raw_value, "boundary") orelse return false;
         return std.mem.eql(u8, range.value, boundary);
     }
 
@@ -263,7 +263,7 @@ pub const Serializer = struct {
         source: []const u8,
         w: *writerlib.Writer,
     ) Error!void {
-        const existing = findBoundaryParamRange(h.raw_value);
+        const existing = headerslib.Header.findParam(h.raw_value, "boundary");
         if (existing) |range| {
             if (std.mem.eql(u8, range.value, boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
                 return w.writeAll(source[h.span.offset..][0..h.span.len]);
@@ -291,104 +291,6 @@ pub const Serializer = struct {
         try w.writeAll(boundary);
         try w.writeAll("\"");
         try w.writeAll(opts.eol());
-    }
-
-    const BoundaryParamRange = struct {
-        start: usize,
-        end: usize,
-        value: []const u8,
-    };
-
-    fn findBoundaryParamRange(raw_value: []const u8) ?BoundaryParamRange {
-        var i: usize = 0;
-        var in_quotes = false;
-
-        while (i < raw_value.len) {
-            if (in_quotes) {
-                if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
-                    i += 2;
-                    continue;
-                }
-                if (raw_value[i] == '"') {
-                    in_quotes = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            if (raw_value[i] == '"') {
-                in_quotes = true;
-                i += 1;
-                continue;
-            }
-
-            if (raw_value[i] != ';') {
-                i += 1;
-                continue;
-            }
-
-            // Advance past ';' and whitespace
-            i += 1;
-            while (i < raw_value.len and isParamWs(raw_value[i])) {
-                i += 1;
-            }
-
-            const param_start = i;
-            while (i < raw_value.len and raw_value[i] != '=' and raw_value[i] != ';' and !isParamWs(raw_value[i])) {
-                i += 1;
-            }
-            const name_end = i;
-            const param_name = raw_value[param_start..name_end];
-
-            while (i < raw_value.len and isParamWs(raw_value[i])) {
-                i += 1;
-            }
-            if (i >= raw_value.len or raw_value[i] != '=') {
-                continue;
-            }
-            i += 1; // skip '='
-            while (i < raw_value.len and isParamWs(raw_value[i])) {
-                i += 1;
-            }
-
-            var val_start = i;
-            var val_end = i;
-            if (i < raw_value.len and raw_value[i] == '"') {
-                i += 1; // skip opening '"'
-                val_start = i;
-                while (i < raw_value.len and raw_value[i] != '"') {
-                    if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                }
-                val_end = i;
-                if (i < raw_value.len and raw_value[i] == '"') {
-                    i += 1; // skip closing '"'
-                }
-            } else {
-                val_start = i;
-                while (i < raw_value.len and raw_value[i] != ';' and !isParamWs(raw_value[i])) {
-                    i += 1;
-                }
-                val_end = i;
-            }
-            const param_end = i;
-
-            if (std.ascii.eqlIgnoreCase(param_name, "boundary")) {
-                return .{
-                    .start = param_start,
-                    .end = param_end,
-                    .value = raw_value[val_start..val_end],
-                };
-            }
-        }
-        return null;
-    }
-
-    fn isParamWs(c: u8) bool {
-        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
     }
 
     fn useFastPathWholePart(part: *const doclib.Part, opts: Options, is_root: bool) bool {

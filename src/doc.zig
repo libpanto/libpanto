@@ -483,13 +483,25 @@ pub const Part = struct {
         };
     }
 
+    pub fn isMessageRfc822(self: *const Part) bool {
+        const idx = self.findHeader("Content-Type", 0) orelse return false;
+        return headers.Header.isMessageRfc822(self.headers.items[idx].value);
+    }
+
+    pub fn isMessageGlobal(self: *const Part) bool {
+        const idx = self.findHeader("Content-Type", 0) orelse return false;
+        return headers.Header.isMessageGlobal(self.headers.items[idx].value);
+    }
+
     pub fn cteRaw(self: *const Part) []const u8 {
         const idx = self.findHeader("Content-Transfer-Encoding", 0) orelse return "";
         return self.headers.items[idx].value;
     }
 
     pub fn cte(self: *const Part) abi_types.PantoCTE {
-        const v = std.mem.trim(u8, self.cteRaw(), " \t");
+        const v = headers.Header.singleToken(self.cteRaw()) orelse {
+            return abi_types.PantoCTE.cte_unknown;
+        };
 
         if (v.len == 0) {
             // default per RFC 2045 6.1

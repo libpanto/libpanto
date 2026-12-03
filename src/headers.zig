@@ -87,6 +87,227 @@ pub const Header = struct {
     pub fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
         return std.ascii.eqlIgnoreCase(a, b);
     }
+
+    pub const MediaType = struct {
+        typ: []const u8,
+        sub: []const u8,
+    };
+
+    pub const ParamMatch = struct {
+        start: usize,
+        end: usize,
+        value: []const u8,
+        quoted: bool,
+        unterminated_quote: bool,
+    };
+
+    fn isWs(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+    }
+
+    fn isTSpecial(c: u8) bool {
+        return switch (c) {
+            '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=' => true,
+            else => false,
+        };
+    }
+
+    fn isTokenChar(c: u8) bool {
+        return c >= 33 and c <= 126 and !isTSpecial(c);
+    }
+
+    /// Skip whitespace and RFC 5322 §3.2.2 nested `(...)` comments (CFWS).
+    pub fn skipCfws(s: []const u8, start: usize) usize {
+        var i = start;
+        while (i < s.len) {
+            if (isWs(s[i])) {
+                i += 1;
+                continue;
+            }
+            if (s[i] == '(') {
+                var depth: usize = 1;
+                i += 1;
+                while (i < s.len and depth > 0) {
+                    if (s[i] == '\\' and i + 1 < s.len) {
+                        i += 2;
+                        continue;
+                    }
+                    if (s[i] == '(') {
+                        depth += 1;
+                    } else if (s[i] == ')') {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        return i;
+    }
+
+    /// Extract a single RFC 2045 token surrounded only by CFWS/comments (e.g. CTE mechanism).
+    /// Returns null if the value has trailing non-comment garbage (e.g. "base64 extra").
+    pub fn singleToken(value: []const u8) ?[]const u8 {
+        const start = skipCfws(value, 0);
+        if (start >= value.len) {
+            return "";
+        }
+        var end = start;
+        while (end < value.len and isTokenChar(value[end])) {
+            end += 1;
+        }
+        if (end == start) {
+            return null;
+        }
+        if (skipCfws(value, end) != value.len) {
+            return null;
+        }
+        return value[start..end];
+    }
+
+    /// Parse `type "/" subtype` from a Content-Type header value, skipping RFC 5322 comments/CFWS.
+    pub fn parseMediaType(value: []const u8) ?MediaType {
+        const type_start = skipCfws(value, 0);
+        var i = type_start;
+        while (i < value.len and isTokenChar(value[i])) {
+            i += 1;
+        }
+        if (i == type_start) {
+            return null;
+        }
+        const typ = value[type_start..i];
+
+        i = skipCfws(value, i);
+        if (i >= value.len or value[i] != '/') {
+            return null;
+        }
+        i = skipCfws(value, i + 1);
+
+        const sub_start = i;
+        while (i < value.len and isTokenChar(value[i])) {
+            i += 1;
+        }
+        if (i == sub_start) {
+            return null;
+        }
+        return .{
+            .typ = typ,
+            .sub = value[sub_start..i],
+        };
+    }
+
+    pub fn isMultipart(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "multipart");
+    }
+
+    pub fn isMultipartRelated(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "related");
+    }
+
+    pub fn isMessageRfc822(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "rfc822");
+    }
+
+    pub fn isMessageGlobal(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "global");
+    }
+
+    /// Find a Content-Type parameter (`; name=value`) by case-insensitive name,
+    /// properly skipping RFC 5322 nested `(...)` comments and quoted strings.
+    pub fn findParam(raw_value: []const u8, target_name: []const u8) ?ParamMatch {
+        var i: usize = 0;
+        var in_quotes = false;
+
+        while (i < raw_value.len) {
+            if (in_quotes) {
+                if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
+                    i += 2;
+                    continue;
+                }
+                if (raw_value[i] == '"') {
+                    in_quotes = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            if (raw_value[i] == '(') {
+                i = skipCfws(raw_value, i);
+                continue;
+            }
+
+            if (raw_value[i] == '"') {
+                in_quotes = true;
+                i += 1;
+                continue;
+            }
+
+            if (raw_value[i] != ';') {
+                i += 1;
+                continue;
+            }
+
+            // Advance past ';' and any CFWS/comments
+            i = skipCfws(raw_value, i + 1);
+            const param_start = i;
+            while (i < raw_value.len and isTokenChar(raw_value[i])) {
+                i += 1;
+            }
+            const param_name = raw_value[param_start..i];
+
+            i = skipCfws(raw_value, i);
+            if (i >= raw_value.len or raw_value[i] != '=') {
+                continue;
+            }
+            i = skipCfws(raw_value, i + 1);
+
+            var val_start = i;
+            var val_end = i;
+            var quoted = false;
+            var unterminated_quote = false;
+            if (i < raw_value.len and raw_value[i] == '"') {
+                quoted = true;
+                i += 1;
+                val_start = i;
+                while (i < raw_value.len and raw_value[i] != '"') {
+                    if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                val_end = i;
+                if (i < raw_value.len and raw_value[i] == '"') {
+                    i += 1;
+                } else {
+                    unterminated_quote = true;
+                }
+            } else {
+                val_start = i;
+                while (i < raw_value.len and !isWs(raw_value[i]) and raw_value[i] != ';' and raw_value[i] != '(' and raw_value[i] != ')') {
+                    i += 1;
+                }
+                val_end = i;
+            }
+            const param_end = i;
+
+            if (param_name.len > 0 and std.ascii.eqlIgnoreCase(param_name, target_name)) {
+                return .{
+                    .start = param_start,
+                    .end = param_end,
+                    .value = raw_value[val_start..val_end],
+                    .quoted = quoted,
+                    .unterminated_quote = unterminated_quote,
+                };
+            }
+        }
+        return null;
+    }
 };
 
 test "Header.validateName enforces RFC 5322 ftext" {
@@ -135,4 +356,27 @@ test "Header.unfold and eqlIgnoreCase" {
     try std.testing.expect(Header.eqlIgnoreCase("Content-Type", "content-type"));
     try std.testing.expect(Header.eqlIgnoreCase("MIME-Version", "mime-version"));
     try std.testing.expect(!Header.eqlIgnoreCase("Content-Type", "Content-ID"));
+}
+
+test "Header structured CFWS/comment parsing (RFC 2045 §5.1 / §6.1 / RFC 5322 §3.2.2)" {
+    // singleToken with comments vs trailing garbage
+    try std.testing.expectEqualStrings("base64", Header.singleToken("base64 (RFC 2045)").?);
+    try std.testing.expectEqualStrings("7bit", Header.singleToken("(outer (nested)) 7bit").?);
+    try std.testing.expectEqualStrings("", Header.singleToken("  (only comment)  ").?);
+    try std.testing.expect(Header.singleToken("base64 extra") == null);
+
+    // parseMediaType with CFWS and comments
+    try std.testing.expect(Header.isMultipart("(lead) multipart / mixed (tail); boundary=b1"));
+    try std.testing.expect(Header.isMultipartRelated("multipart/related (RFC 2387); type=\"text/html\""));
+    try std.testing.expect(Header.isMessageRfc822("message/rfc822 (embedded)"));
+    try std.testing.expect(Header.isMessageGlobal("message / global (UTF-8)"));
+
+    // findParam ignores comments containing '; boundary=fake' and stops unquoted token before '('
+    const p1 = Header.findParam("multipart/mixed (c; boundary=fake); (a; boundary=fake2) boundary=real(trailing)", "boundary").?;
+    try std.testing.expectEqualStrings("real", p1.value);
+    try std.testing.expect(!p1.quoted);
+    try std.testing.expect(!p1.unterminated_quote);
+
+    const p2 = Header.findParam("multipart/mixed; boundary=\"unterminated", "boundary").?;
+    try std.testing.expect(p2.unterminated_quote);
 }

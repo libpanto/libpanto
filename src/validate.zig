@@ -136,8 +136,10 @@ const Validator = struct {
             );
         }
 
-        // RFC 2045 §6.4: composite types cannot use base64 or quoted-printable.
-        if (part.kind == .multipart or part.kind == .message) {
+        // RFC 2045 §6.4 + RFC 6532 §3.5: multipart/* and message/rfc822 cannot use base64 or QP;
+        // message/global permits any CTE.
+        const is_restricted_composite = (part.kind == .multipart or part.kind == .message or part.isMessageRfc822()) and !part.isMessageGlobal();
+        if (is_restricted_composite) {
             if (cte == .cte_base64 or cte == .cte_quoted_printable) {
                 self.emit(
                     .illegal_composite_cte,
@@ -248,7 +250,7 @@ const Validator = struct {
         // RFC 2387: multipart/related should specify a `type` parameter.
         if (part.findHeader("Content-Type", 0)) |ct_idx| {
             const ct = part.headers.items[ct_idx];
-            if (isMultipartRelated(ct.value) and !hasParam(ct.value, "type")) {
+            if (headerlib.Header.isMultipartRelated(ct.value) and headerlib.Header.findParam(ct.value, "type") == null) {
                 self.emit(
                     .missing_related_type,
                     .warning,
@@ -324,61 +326,6 @@ fn getContentId(part: *const doclib.Part) ?[]const u8 {
     const idx = part.findHeader("Content-ID", 0) orelse return null;
     const trimmed = std.mem.trim(u8, part.headers.items[idx].value, " \t\r\n");
     return if (trimmed.len == 0) null else trimmed;
-}
-
-fn isMultipartRelated(ct_value: []const u8) bool {
-    const semi = std.mem.findScalar(u8, ct_value, ';') orelse ct_value.len;
-    const media = std.mem.trim(u8, ct_value[0..semi], " \t\r\n");
-    return std.ascii.eqlIgnoreCase(media, "multipart/related");
-}
-
-fn isParamWs(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-}
-
-fn hasParam(value: []const u8, target_name: []const u8) bool {
-    var i: usize = 0;
-    var in_quotes = false;
-
-    while (i < value.len) {
-        if (in_quotes) {
-            if (value[i] == '\\' and i + 1 < value.len) {
-                i += 2;
-                continue;
-            }
-            if (value[i] == '"') {
-                in_quotes = false;
-            }
-            i += 1;
-            continue;
-        }
-        if (value[i] == '"') {
-            in_quotes = true;
-            i += 1;
-            continue;
-        }
-        if (value[i] != ';') {
-            i += 1;
-            continue;
-        }
-
-        i += 1;
-        while (i < value.len and isParamWs(value[i])) {
-            i += 1;
-        }
-        const name_start = i;
-        while (i < value.len and value[i] != '=' and value[i] != ';' and !isParamWs(value[i])) {
-            i += 1;
-        }
-        const param_name = value[name_start..i];
-        while (i < value.len and isParamWs(value[i])) {
-            i += 1;
-        }
-        if (i < value.len and value[i] == '=' and std.ascii.eqlIgnoreCase(param_name, target_name)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 fn hasLineExceeding(bytes: []const u8, limit: usize) bool {
