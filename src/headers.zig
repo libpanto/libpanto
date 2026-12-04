@@ -126,6 +126,13 @@ pub const Header = struct {
         return c == ' ' or c == '\t' or c == '\r' or c == '\n';
     }
 
+    fn isUnquotedParamStop(c: u8) bool {
+        return isWs(c) or switch (c) {
+            ';', '(', ')', '"', '<', '>', ',', '\\', '[', ']', '=' => true,
+            else => false,
+        };
+    }
+
     fn isTSpecial(c: u8) bool {
         return switch (c) {
             '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=' => true,
@@ -317,7 +324,7 @@ pub const Header = struct {
                 }
             } else {
                 val_start = i;
-                while (i < raw_value.len and !isWs(raw_value[i]) and raw_value[i] != ';' and raw_value[i] != '(' and raw_value[i] != ')') {
+                while (i < raw_value.len and !isUnquotedParamStop(raw_value[i])) {
                     i += 1;
                 }
                 val_end = i;

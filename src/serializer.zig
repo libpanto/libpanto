@@ -120,6 +120,7 @@ pub const Serializer = struct {
 
         switch (part.kind) {
             .leaf => {
+                try validateHeaders(part, "", opts, is_root);
                 if (!opts.canonicalize and !part.body_dirty and part.body_span.valid) {
                     return;
                 }
@@ -133,6 +134,7 @@ pub const Serializer = struct {
                 }
             },
             .message => {
+                try validateHeaders(part, "", opts, is_root);
                 if (part.children.items.len > 1) {
                     return Error.InvalidArgument;
                 }
@@ -148,9 +150,48 @@ pub const Serializer = struct {
                 }
                 var boundary_buf: [70]u8 = undefined;
                 const resolved = try resolveBoundary(part, opts, bmap, &boundary_buf);
+                try validateHeaders(part, resolved, opts, is_root);
                 try bmap.put(part, resolved);
             },
             _ => return Error.InvalidState,
+        }
+    }
+
+    fn validateHeaders(part: *const doclib.Part, resolved_boundary: []const u8, opts: Options, is_root: bool) Error!void {
+        const can_use_header_fast_path = useFastPathHeaders(part, opts, is_root) and
+            (part.kind != .multipart or (part.boundary.len > 0 and std.mem.eql(u8, resolved_boundary, part.boundary) and contentTypeHasExactBoundary(part, resolved_boundary)));
+        if (can_use_header_fast_path) {
+            return;
+        }
+
+        var saw_content_type = false;
+        for (part.headers.items) |h| {
+            if (part.kind == .multipart and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
+                if (!saw_content_type) {
+                    saw_content_type = true;
+                    const existing = headerslib.Header.findParam(h.raw_value, "boundary");
+                    if (existing) |range| {
+                        if (paramMatchesBoundary(range, resolved_boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+                            continue;
+                        }
+                        headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
+                        headerslib.Header.validateValue(h.raw_value[0..range.start]) catch return Error.InvalidSyntax;
+                        headerslib.Header.validateValue(h.raw_value[range.end..]) catch return Error.InvalidSyntax;
+                    } else {
+                        headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
+                        const trimmed = std.mem.trimEnd(u8, h.raw_value, " \t\r\n");
+                        headerslib.Header.validateValue(trimmed) catch return Error.InvalidSyntax;
+                    }
+                }
+                continue;
+            }
+
+            if (!opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+                continue;
+            }
+
+            headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
+            headerslib.Header.validateValue(h.raw_value) catch return Error.InvalidSyntax;
         }
     }
 
@@ -276,12 +317,18 @@ pub const Serializer = struct {
 
     fn resolveBoundary(part: *const doclib.Part, opts: Options, bmap: *BoundaryMap, buf: *[70]u8) Error![]const u8 {
         if (part.boundary.len > 0) {
-            const collides = try boundaryCollidesWithMap(part, opts, bmap, part.boundary);
-            if (!collides) {
-                return part.boundary;
-            }
-            if (!opts.regenerate_colliding_boundary) {
-                return Error.BoundaryCollision;
+            if (!doclib.Part.isValidBoundary(part.boundary)) {
+                if (!opts.regenerate_colliding_boundary) {
+                    return Error.InvalidSyntax;
+                }
+            } else {
+                const collides = try boundaryCollidesWithMap(part, opts, bmap, part.boundary);
+                if (!collides) {
+                    return part.boundary;
+                }
+                if (!opts.regenerate_colliding_boundary) {
+                    return Error.BoundaryCollision;
+                }
             }
         }
 

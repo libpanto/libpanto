@@ -1184,3 +1184,81 @@ test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
     try serializerlib.Serializer.writeDoc(doc, .{}, &w);
     try std.testing.expectEqualStrings(msg, sink.buf[0..sink.len]);
 }
+
+test "VULN-04: header parameter and control-byte injection on dirty/canonical serialization" {
+    const serializerlib = @import("serializer.zig");
+    const writerlib = @import("writer.zig");
+
+    const Sink = struct {
+        buf: [1024]u8 = @splat(0),
+        len: usize = 0,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+    };
+
+    // 1. Unquoted parameter value must stop at '"' and other tspecials (no parameter injection).
+    const p = headerlib.Header.findParam("multipart/mixed; boundary=a\"; evil=\"1", "boundary").?;
+    try std.testing.expectEqualStrings("a", p.value);
+
+    // 2. Leniently parsed multipart with invalid boundary (contains bare CR).
+    const bad_boundary_msg =
+        "Content-Type: multipart/mixed; boundary=\"a\rb\"\r\n" ++
+        "\r\n" ++
+        "--a\rb\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "hello\r\n" ++
+        "--a\rb--";
+
+    const doc_b = try parse(bad_boundary_msg, .{ .mode = .lenient }, true, null);
+    defer doc_b.destroy();
+
+    // Mutate child to force non-fast-path multipart serialization.
+    try doc_b.root.children.items[0].setBodyRaw("updated", .cte_7bit);
+
+    // Without regeneration: must fail pre-flight with InvalidSyntax and 0 bytes written.
+    var sink1 = Sink{};
+    var w1 = try writerlib.Writer.init(.{
+        .struct_size = @sizeOf(abi_types.PantoWriter),
+        .ctx = &sink1,
+        .write = &Sink.writeCb,
+    });
+    try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_b, .{}, &w1));
+    try std.testing.expectEqual(@as(usize, 0), sink1.len);
+
+    // With regeneration: must replace invalid boundary with a clean generated one.
+    var sink2 = Sink{};
+    var w2 = try writerlib.Writer.init(.{
+        .struct_size = @sizeOf(abi_types.PantoWriter),
+        .ctx = &sink2,
+        .write = &Sink.writeCb,
+    });
+    try serializerlib.Serializer.writeDoc(doc_b, .{ .regenerate_colliding_boundary = true }, &w2);
+    const out2 = sink2.buf[0..sink2.len];
+    try std.testing.expect(std.mem.indexOf(u8, out2, "boundary=\"----=_Part_00000001\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2, "a\rb") == null);
+
+    // 3. Leniently parsed header with NUL / bare CR must be rejected pre-flight on canonicalize.
+    const ctl_msg =
+        "Subject: bad\x00header\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "body";
+
+    const doc_ctl = try parse(ctl_msg, .{ .mode = .lenient }, true, null);
+    defer doc_ctl.destroy();
+
+    var sink3 = Sink{};
+    var w3 = try writerlib.Writer.init(.{
+        .struct_size = @sizeOf(abi_types.PantoWriter),
+        .ctx = &sink3,
+        .write = &Sink.writeCb,
+    });
+    try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_ctl, .{ .canonicalize = true }, &w3));
+    try std.testing.expectEqual(@as(usize, 0), sink3.len);
+}
