@@ -241,51 +241,55 @@ const Validator = struct {
                         };
                     },
                     .cte_7bit => {
-                        ctelib.encode(.cte_7bit, bytes, &nw) catch {
-                            const v = classifyTextCteViolation(bytes, true);
-                            self.emit(
-                                v.code,
-                                .err,
-                                part.body_span,
-                                v.message,
-                                part,
-                                .err_encoding_violation,
-                            );
-                        };
+                        if (ctelib.findTextCteViolation(bytes, 0x7f)) |v| {
+                            self.emitTextCteViolation(part, v, true);
+                        }
                     },
                     .cte_8bit => {
-                        ctelib.encode(.cte_8bit, bytes, &nw) catch {
-                            const v = classifyTextCteViolation(bytes, false);
-                            self.emit(
-                                v.code,
-                                .err,
-                                part.body_span,
-                                v.message,
-                                part,
-                                .err_encoding_violation,
-                            );
-                        };
+                        if (ctelib.findTextCteViolation(bytes, 0xff)) |v| {
+                            self.emitTextCteViolation(part, v, false);
+                        }
                     },
                     else => {},
                 }
             },
             .decoded => |bytes| {
-                ctelib.encode(cte, bytes, &nw) catch {
-                    const v = if (cte == .cte_7bit or cte == .cte_8bit)
-                        classifyTextCteViolation(bytes, cte == .cte_7bit)
-                    else
-                        TextCteViolation{ .code = .none, .message = "leaf body cannot be encoded with configured CTE" };
-                    self.emit(
-                        v.code,
-                        .err,
-                        part.body_span,
-                        v.message,
-                        part,
-                        .err_encoding_violation,
-                    );
-                };
+                if (cte == .cte_7bit or cte == .cte_8bit) {
+                    const is_7bit = cte == .cte_7bit;
+                    if (ctelib.findTextCteViolation(bytes, if (is_7bit) 0x7f else 0xff)) |v| {
+                        self.emitTextCteViolation(part, v, is_7bit);
+                    }
+                } else {
+                    ctelib.encode(cte, bytes, &nw) catch {
+                        self.emit(
+                            .none,
+                            .err,
+                            part.body_span,
+                            "leaf body cannot be encoded with configured CTE",
+                            part,
+                            .err_encoding_violation,
+                        );
+                    };
+                }
             },
         }
+    }
+
+    fn emitTextCteViolation(self: *Validator, part: *const doclib.Part, v: ctelib.TextCteViolation, is_7bit: bool) void {
+        const code: abi_types.PantoDiagCode = switch (v) {
+            .bare_cr => .bare_cr,
+            .bare_lf => .bare_lf,
+            .line_too_long => .line_too_long,
+            .nul_byte, .non_ascii => .none,
+        };
+        const msg: []const u8 = switch (v) {
+            .nul_byte => if (is_7bit) "7bit leaf body contains NUL byte" else "8bit leaf body contains NUL byte",
+            .non_ascii => "7bit leaf body contains non-ASCII byte (>0x7F)",
+            .bare_cr => if (is_7bit) "7bit leaf body contains bare CR" else "8bit leaf body contains bare CR",
+            .bare_lf => if (is_7bit) "7bit leaf body contains bare LF" else "8bit leaf body contains bare LF",
+            .line_too_long => if (is_7bit) "7bit leaf body exceeds 998-octet line limit" else "8bit leaf body exceeds 998-octet line limit",
+        };
+        self.emit(code, .err, part.body_span, msg, part, .err_encoding_violation);
     }
 
     fn validateMultipart(self: *Validator, part: *const doclib.Part) void {
@@ -387,61 +391,6 @@ fn getContentId(part: *const doclib.Part) ?[]const u8 {
     const idx = part.findHeader("Content-ID", 0) orelse return null;
     const trimmed = std.mem.trim(u8, part.headers.items[idx].value, " \t\r\n");
     return if (trimmed.len == 0) null else trimmed;
-}
-
-const TextCteViolation = struct {
-    code: abi_types.PantoDiagCode,
-    message: []const u8,
-};
-
-fn classifyTextCteViolation(bytes: []const u8, is_7bit: bool) TextCteViolation {
-    const max_byte: u8 = if (is_7bit) 0x7f else 0xff;
-    var line_len: usize = 0;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const b = bytes[i];
-        if (b == 0) {
-            return .{
-                .code = .none,
-                .message = if (is_7bit) "7bit leaf body contains NUL byte" else "8bit leaf body contains NUL byte",
-            };
-        }
-        if (b > max_byte) {
-            return .{
-                .code = .none,
-                .message = "7bit leaf body contains non-ASCII byte (>0x7F)",
-            };
-        }
-        if (b == '\r') {
-            if (i + 1 >= bytes.len or bytes[i + 1] != '\n') {
-                return .{
-                    .code = .bare_cr,
-                    .message = if (is_7bit) "7bit leaf body contains bare CR" else "8bit leaf body contains bare CR",
-                };
-            }
-            line_len = 0;
-            i += 2;
-            continue;
-        }
-        if (b == '\n') {
-            return .{
-                .code = .bare_lf,
-                .message = if (is_7bit) "7bit leaf body contains bare LF" else "8bit leaf body contains bare LF",
-            };
-        }
-        line_len += 1;
-        if (line_len > 998) {
-            return .{
-                .code = .line_too_long,
-                .message = if (is_7bit) "7bit leaf body exceeds 998-octet line limit" else "8bit leaf body exceeds 998-octet line limit",
-            };
-        }
-        i += 1;
-    }
-    return .{
-        .code = .none,
-        .message = if (is_7bit) "leaf body violates 7bit CTE constraints" else "leaf body violates 8bit CTE constraints",
-    };
 }
 
 test "validateDoc reports warnings and errors without mutating doc and supports early stop" {

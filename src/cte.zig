@@ -9,16 +9,28 @@ const Error = error{
     WriteFailed,
 };
 
+pub const TextCteViolation = enum {
+    nul_byte,
+    non_ascii,
+    bare_cr,
+    bare_lf,
+    line_too_long,
+};
+
 pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
     switch (cte) {
         .cte_auto => try encode(selectAuto(input), input, w),
         .cte_binary => try w.writeAll(input),
         .cte_7bit => {
-            try validate_7bit_or_8bit_input(input, 0x7f);
+            if (findTextCteViolation(input, 0x7f) != null) {
+                return Error.EncodingViolation;
+            }
             try w.writeAll(input);
         },
         .cte_8bit => {
-            try validate_7bit_or_8bit_input(input, 0xff);
+            if (findTextCteViolation(input, 0xff) != null) {
+                return Error.EncodingViolation;
+            }
             try w.writeAll(input);
         },
         .cte_base64 => {
@@ -342,20 +354,23 @@ fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
     }
 }
 
-fn validate_7bit_or_8bit_input(input: []const u8, max_byte: u8) Error!void {
+pub fn findTextCteViolation(input: []const u8, max_byte: u8) ?TextCteViolation {
     // Assumes the full buffer is passed at once rather than streamed in chunks.
     // If streamed in chunks later, track line_len across chunks for the 998-octet RFC limit.
     var line_len: usize = 0;
     var i: usize = 0;
     while (i < input.len) {
         const b = input[i];
-        if (b == 0 or b > max_byte) {
-            return Error.EncodingViolation;
+        if (b == 0) {
+            return .nul_byte;
+        }
+        if (b > max_byte) {
+            return .non_ascii;
         }
 
         if (b == '\r') {
             if (i + 1 >= input.len or input[i + 1] != '\n') {
-                return Error.EncodingViolation;
+                return .bare_cr;
             }
 
             line_len = 0;
@@ -363,17 +378,18 @@ fn validate_7bit_or_8bit_input(input: []const u8, max_byte: u8) Error!void {
             continue;
         }
         if (b == '\n') {
-            return Error.EncodingViolation; // bare LF
+            return .bare_lf;
         }
 
         line_len += 1;
 
         if (line_len > 998) {
-            return Error.EncodingViolation;
+            return .line_too_long;
         }
 
         i += 1;
     }
+    return null;
 }
 
 const TestSink = struct {
