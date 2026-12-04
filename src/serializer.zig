@@ -157,9 +157,7 @@ pub const Serializer = struct {
     }
 
     fn validateHeaders(part: *const doclib.Part, resolved_boundary: []const u8, opts: Options, is_root: bool) Error!void {
-        const can_use_header_fast_path = useFastPathHeaders(part, opts, is_root) and
-            (part.kind != .multipart or (part.boundary.len > 0 and std.mem.eql(u8, resolved_boundary, part.boundary) and contentTypeHasExactBoundary(part, resolved_boundary)));
-        if (can_use_header_fast_path) {
+        if (canUseHeaderBlockFastPath(part, resolved_boundary, opts, is_root)) {
             return;
         }
 
@@ -170,7 +168,7 @@ pub const Serializer = struct {
                     saw_content_type = true;
                     const existing = headerslib.Header.findParam(h.raw_value, "boundary");
                     if (existing) |range| {
-                        if (paramMatchesBoundary(range, resolved_boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+                        if (paramMatchesBoundary(range, resolved_boundary) and canUseSingleHeaderFastPath(h, opts)) {
                             continue;
                         }
                         headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
@@ -185,7 +183,7 @@ pub const Serializer = struct {
                 continue;
             }
 
-            if (!opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+            if (canUseSingleHeaderFastPath(h, opts)) {
                 continue;
             }
 
@@ -219,10 +217,7 @@ pub const Serializer = struct {
         }
 
         // Write headers
-        const can_use_header_fast_path = useFastPathHeaders(part, opts, is_root) and
-            (part.kind != .multipart or (part.boundary.len > 0 and std.mem.eql(u8, resolved_boundary, part.boundary) and contentTypeHasExactBoundary(part, resolved_boundary)));
-
-        if (can_use_header_fast_path) {
+        if (canUseHeaderBlockFastPath(part, resolved_boundary, opts, is_root)) {
             try w.writeAll(part.doc.source[part.header_span.offset..][0..part.header_span.len]);
         } else {
             var saw_content_type = false;
@@ -235,7 +230,7 @@ pub const Serializer = struct {
                     // Drop duplicate Content-Type headers on dirty/canonicalized multipart writes so
                     // a stale colliding boundary is never emitted on a second Content-Type line.
                     continue;
-                } else if (!opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+                } else if (canUseSingleHeaderFastPath(h, opts)) {
                     try w.writeAll(part.doc.source[h.span.offset..][0..h.span.len]);
                 } else {
                     try w.writeAll(h.name);
@@ -408,7 +403,7 @@ pub const Serializer = struct {
     ) Error!void {
         const existing = headerslib.Header.findParam(h.raw_value, "boundary");
         if (existing) |range| {
-            if (paramMatchesBoundary(range, boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+            if (paramMatchesBoundary(range, boundary) and canUseSingleHeaderFastPath(h, opts)) {
                 return w.writeAll(source[h.span.offset..][0..h.span.len]);
             }
             try w.writeAll(h.name);
@@ -436,24 +431,32 @@ pub const Serializer = struct {
         try w.writeAll(opts.eol());
     }
 
-    fn useFastPathWholePart(part: *const doclib.Part, opts: Options, is_root: bool) bool {
-        const use_fast = !part.dirty and !opts.canonicalize and opts.line_ending == .preserve and part.raw_span.valid;
+    fn mimeVersionSatisfied(part: *const doclib.Part, opts: Options, is_root: bool) bool {
         if (!is_root) {
-            return use_fast;
+            return true;
         }
-
-        const mime_ok = !opts.ensure_mime_version or part.findHeader("MIME-Version", 0) != null;
-        return use_fast and mime_ok;
+        return !opts.ensure_mime_version or part.findHeader("MIME-Version", 0) != null;
     }
 
-    fn useFastPathHeaders(part: *const doclib.Part, opts: Options, is_root: bool) bool {
-        const use_fast = !opts.canonicalize and opts.line_ending == .preserve and !part.headers_dirty and part.header_span.valid;
-        if (!is_root) {
-            return use_fast;
-        }
+    fn useFastPathWholePart(part: *const doclib.Part, opts: Options, is_root: bool) bool {
+        return !part.dirty and !opts.canonicalize and opts.line_ending == .preserve and part.raw_span.valid and mimeVersionSatisfied(part, opts, is_root);
+    }
 
-        const mime_ok = !opts.ensure_mime_version or part.findHeader("MIME-Version", 0) != null;
-        return use_fast and mime_ok;
+    fn canUseHeaderBlockFastPath(part: *const doclib.Part, resolved_boundary: []const u8, opts: Options, is_root: bool) bool {
+        if (opts.canonicalize or opts.line_ending != .preserve or part.headers_dirty or !part.header_span.valid) {
+            return false;
+        }
+        if (!mimeVersionSatisfied(part, opts, is_root)) {
+            return false;
+        }
+        if (part.kind == .multipart) {
+            return part.boundary.len > 0 and std.mem.eql(u8, resolved_boundary, part.boundary) and contentTypeHasExactBoundary(part, resolved_boundary);
+        }
+        return true;
+    }
+
+    fn canUseSingleHeaderFastPath(h: headerslib.Header, opts: Options) bool {
+        return !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid;
     }
 };
 
