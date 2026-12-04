@@ -130,11 +130,49 @@ pub const Parser = struct {
         return .{ .line = line, .column = col };
     }
 
+    const HeaderBounds = struct {
+        header_end: usize,
+        body_start: usize,
+    };
+
+    fn warnOrFail(
+        self: *Parser,
+        part: *const doclib.Part,
+        code: abi_types.PantoDiagCode,
+        fail_offset: usize,
+        span: abi_types.PantoSpan,
+        message: []const u8,
+    ) Error!void {
+        if (self.opts.mode == .strict) {
+            return self.fail(Error.InvalidSyntax, fail_offset, message);
+        }
+        self.doc.addDiagnostic(.{
+            .code = code,
+            .severity = .warning,
+            .span = span,
+            .message = message,
+            .part = part,
+        }) catch return Error.OutOfMemory;
+    }
+
     fn parseEntity(self: *Parser, part: *doclib.Part, base_offset: usize, bytes: []const u8, depth: u32) Error!void {
         if (self.opts.max_depth > 0 and depth > self.opts.max_depth) {
             return self.fail(Error.LimitExceeded, base_offset, "max_depth limit exceeded");
         }
 
+        const bounds = try self.parseHeaderBlock(part, base_offset, bytes);
+
+        part.raw_span = .{ .offset = base_offset, .len = bytes.len, .valid = true };
+        part.header_span = .{ .offset = base_offset, .len = bounds.header_end, .valid = true };
+        part.body_span = .{ .offset = base_offset + bounds.body_start, .len = bytes.len - bounds.body_start, .valid = true };
+        part.dirty = false;
+        part.headers_dirty = false;
+        part.body_dirty = false;
+
+        try self.parseEntityBody(part, base_offset + bounds.body_start, bytes[bounds.body_start..], depth);
+    }
+
+    fn parseHeaderBlock(self: *Parser, part: *doclib.Part, base_offset: usize, bytes: []const u8) Error!HeaderBounds {
         var pos: usize = 0;
         var header_end: usize = bytes.len;
         var body_start: usize = bytes.len;
@@ -145,7 +183,6 @@ pub const Parser = struct {
             pos = line.next_pos;
 
             if (line.content.len == 0) {
-                // end of headers, content should start here.
                 header_end = line.start;
                 body_start = line.next_pos;
                 break;
@@ -162,32 +199,14 @@ pub const Parser = struct {
             };
 
             if (line.content[0] == ' ' or line.content[0] == '\t') {
-                // handle folded line continuation per RFC 5322 §2.2.3
+                // Handle folded line continuation per RFC 5322 Section 2.2.3.
                 if (part.headers.items.len == 0) {
-                    if (self.opts.mode == .strict) {
-                        return self.fail(Error.InvalidSyntax, line_span.offset, "folded header continuation without preceding header");
-                    }
-                    self.doc.addDiagnostic(.{
-                        .code = .malformed_header,
-                        .severity = .warning,
-                        .span = line_span,
-                        .message = "folded header continuation without preceding header",
-                        .part = part,
-                    }) catch return Error.OutOfMemory;
+                    try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "folded header continuation without preceding header");
                     continue;
                 }
 
                 if (headerlib.Header.validateValue(line.content)) |_| {} else |_| {
-                    if (self.opts.mode == .strict) {
-                        return self.fail(Error.InvalidSyntax, line_span.offset, "invalid folded header continuation value");
-                    }
-                    self.doc.addDiagnostic(.{
-                        .code = .malformed_header,
-                        .severity = .warning,
-                        .span = line_span,
-                        .message = "invalid folded header continuation value",
-                        .part = part,
-                    }) catch return Error.OutOfMemory;
+                    try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "invalid folded header continuation value");
                 }
 
                 const prev = &part.headers.items[part.headers.items.len - 1];
@@ -201,54 +220,26 @@ pub const Parser = struct {
             }
 
             const idx = std.mem.findScalar(u8, line.content, ':') orelse {
-                if (self.opts.mode == .strict) {
-                    return self.fail(Error.InvalidSyntax, line_span.offset, "header line missing ':' separator");
-                }
-                self.doc.addDiagnostic(.{
-                    .code = .malformed_header,
-                    .severity = .warning,
-                    .span = line_span,
-                    .message = "header line missing ':' separator",
-                    .part = part,
-                }) catch return Error.OutOfMemory;
+                try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "header line missing ':' separator");
                 continue;
             };
 
             const header_name = line.content[0..idx];
             if (headerlib.Header.validateName(header_name)) |_| {} else |_| {
-                if (self.opts.mode == .strict) {
-                    return self.fail(Error.InvalidSyntax, line_span.offset, "invalid header field name");
-                }
-                self.doc.addDiagnostic(.{
-                    .code = .malformed_header,
-                    .severity = .warning,
-                    .span = line_span,
-                    .message = "invalid header field name",
-                    .part = part,
-                }) catch return Error.OutOfMemory;
+                try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "invalid header field name");
                 continue;
             }
 
-            // find starting position of value after ':', skipping leading SP/HTAB
+            // Skip leading SP/HTAB after ':'.
             var val_start = idx + 1;
             while (val_start < line.content.len and (line.content[val_start] == ' ' or line.content[val_start] == '\t')) {
                 val_start += 1;
             }
 
             last_header_val_start = line.start + val_start;
-
             const header_value = line.content[val_start..];
             if (headerlib.Header.validateValue(header_value)) |_| {} else |_| {
-                if (self.opts.mode == .strict) {
-                    return self.fail(Error.InvalidSyntax, base_offset + last_header_val_start, "invalid header field value");
-                }
-                self.doc.addDiagnostic(.{
-                    .code = .malformed_header,
-                    .severity = .warning,
-                    .span = line_span,
-                    .message = "invalid header field value",
-                    .part = part,
-                }) catch return Error.OutOfMemory;
+                try self.warnOrFail(part, .malformed_header, base_offset + last_header_val_start, line_span, "invalid header field value");
             }
 
             try part.headers.append(self.doc.arena.allocator(), .{
@@ -269,57 +260,24 @@ pub const Parser = struct {
         try self.checkDuplicateSingletonHeader(part, "Content-Type", "duplicate Content-Type header");
         try self.checkDuplicateSingletonHeader(part, "Content-Transfer-Encoding", "duplicate Content-Transfer-Encoding header");
 
-        part.raw_span = .{ .offset = base_offset, .len = bytes.len, .valid = true };
-        part.header_span = .{ .offset = base_offset, .len = header_end, .valid = true };
-        part.body_span = .{ .offset = base_offset + body_start, .len = bytes.len - body_start, .valid = true };
-        part.dirty = false;
-        part.headers_dirty = false;
-        part.body_dirty = false;
+        return .{ .header_end = header_end, .body_start = body_start };
+    }
 
-        const body_slice = bytes[body_start..];
-        const body_base_offset = base_offset + body_start;
-
+    fn parseEntityBody(
+        self: *Parser,
+        part: *doclib.Part,
+        body_base_offset: usize,
+        body_slice: []const u8,
+        depth: u32,
+    ) Error!void {
         if (part.findHeader("Content-Type", 0)) |ct_idx| {
             const ct_header = part.headers.items[ct_idx];
             if (headerlib.Header.parseMediaType(ct_header.value)) |mt| {
                 if (std.ascii.eqlIgnoreCase(mt.typ, "multipart")) {
-                    const param_opt = headerlib.Header.findParam(ct_header.value, "boundary");
-                    const resolved_b: []const u8 = if (param_opt) |param| blk: {
-                        if (param.quoted and param.has_escaped_chars) {
-                            break :blk try headerlib.Header.unescapeQuoted(self.doc.arena.allocator(), param.value);
-                        }
-                        break :blk param.value;
-                    } else "";
-                    const missing_or_len = param_opt == null or
-                        resolved_b.len == 0 or
-                        resolved_b.len > 70;
-                    const bad_strict_syntax = param_opt != null and
-                        (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(resolved_b));
-
-                    if (missing_or_len or (self.opts.mode == .strict and bad_strict_syntax)) {
-                        if (self.opts.mode == .strict) {
-                            return self.fail(Error.InvalidSyntax, ct_header.span.offset, "multipart Content-Type missing valid boundary parameter");
-                        }
-                        self.doc.addDiagnostic(.{
-                            .code = .malformed_header,
-                            .severity = .warning,
-                            .span = ct_header.span,
-                            .message = "multipart Content-Type missing valid boundary parameter",
-                            .part = part,
-                        }) catch return Error.OutOfMemory;
-                    } else {
-                        if (bad_strict_syntax) {
-                            self.doc.addDiagnostic(.{
-                                .code = .malformed_header,
-                                .severity = .warning,
-                                .span = ct_header.span,
-                                .message = "multipart boundary violates RFC 2046 bchars syntax",
-                                .part = part,
-                            }) catch return Error.OutOfMemory;
-                        }
+                    if (try self.resolveMultipartBoundary(part, ct_header)) |boundary| {
                         try self.checkCompositeCte(part);
                         part.kind = .multipart;
-                        part.boundary = resolved_b;
+                        part.boundary = boundary;
                         part.body = .empty;
                         return self.parseMultipartBody(part, body_base_offset, body_slice, depth);
                     }
@@ -349,6 +307,34 @@ pub const Parser = struct {
         }
 
         part.body = if (body_slice.len == 0) .empty else .{ .raw = body_slice };
+    }
+
+    fn resolveMultipartBoundary(self: *Parser, part: *const doclib.Part, ct_header: headerlib.Header) Error!?[]const u8 {
+        const param_opt = headerlib.Header.findParam(ct_header.value, "boundary");
+        const resolved_b: []const u8 = if (param_opt) |param| blk: {
+            if (param.quoted and param.has_escaped_chars) {
+                break :blk try headerlib.Header.unescapeQuoted(self.doc.arena.allocator(), param.value);
+            }
+            break :blk param.value;
+        } else "";
+
+        const missing_or_len = param_opt == null or resolved_b.len == 0 or resolved_b.len > 70;
+        const bad_strict_syntax = param_opt != null and (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(resolved_b));
+
+        if (missing_or_len or (self.opts.mode == .strict and bad_strict_syntax)) {
+            try self.warnOrFail(part, .malformed_header, ct_header.span.offset, ct_header.span, "multipart Content-Type missing valid boundary parameter");
+            return null;
+        }
+        if (bad_strict_syntax) {
+            self.doc.addDiagnostic(.{
+                .code = .malformed_header,
+                .severity = .warning,
+                .span = ct_header.span,
+                .message = "multipart boundary violates RFC 2046 bchars syntax",
+                .part = part,
+            }) catch return Error.OutOfMemory;
+        }
+        return resolved_b;
     }
 
     // Converts `part` into a composite `message/*` container (0..1 child) and parses any
