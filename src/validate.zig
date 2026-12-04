@@ -243,12 +243,12 @@ const Validator = struct {
                     },
                     .cte_7bit => {
                         ctelib.encode(.cte_7bit, bytes, &nw) catch {
-                            const code: abi_types.PantoDiagCode = if (hasLineExceeding(bytes, 998)) .line_too_long else .none;
+                            const v = classifyTextCteViolation(bytes, true);
                             self.emit(
-                                code,
+                                v.code,
                                 .err,
                                 part.body_span,
-                                "leaf body violates 7bit CTE constraints",
+                                v.message,
                                 part,
                                 .err_encoding_violation,
                             );
@@ -256,12 +256,12 @@ const Validator = struct {
                     },
                     .cte_8bit => {
                         ctelib.encode(.cte_8bit, bytes, &nw) catch {
-                            const code: abi_types.PantoDiagCode = if (hasLineExceeding(bytes, 998)) .line_too_long else .none;
+                            const v = classifyTextCteViolation(bytes, false);
                             self.emit(
-                                code,
+                                v.code,
                                 .err,
                                 part.body_span,
-                                "leaf body violates 8bit CTE constraints",
+                                v.message,
                                 part,
                                 .err_encoding_violation,
                             );
@@ -272,12 +272,15 @@ const Validator = struct {
             },
             .decoded => |bytes| {
                 ctelib.encode(cte, bytes, &nw) catch {
-                    const code: abi_types.PantoDiagCode = if (hasLineExceeding(bytes, 998)) .line_too_long else .none;
+                    const v = if (cte == .cte_7bit or cte == .cte_8bit)
+                        classifyTextCteViolation(bytes, cte == .cte_7bit)
+                    else
+                        TextCteViolation{ .code = .none, .message = "leaf body cannot be encoded with configured CTE" };
                     self.emit(
-                        code,
+                        v.code,
                         .err,
                         part.body_span,
-                        "leaf body cannot be encoded with configured CTE",
+                        v.message,
                         part,
                         .err_encoding_violation,
                     );
@@ -401,17 +404,59 @@ fn getContentId(part: *const doclib.Part) ?[]const u8 {
     return if (trimmed.len == 0) null else trimmed;
 }
 
-fn hasLineExceeding(bytes: []const u8, limit: usize) bool {
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        const lf = std.mem.findScalarPos(u8, bytes, pos, '\n') orelse bytes.len;
-        const line_end = if (lf > pos and lf < bytes.len and bytes[lf - 1] == '\r') lf - 1 else lf;
-        if (line_end - pos > limit) {
-            return true;
+const TextCteViolation = struct {
+    code: abi_types.PantoDiagCode,
+    message: []const u8,
+};
+
+fn classifyTextCteViolation(bytes: []const u8, is_7bit: bool) TextCteViolation {
+    const max_byte: u8 = if (is_7bit) 0x7f else 0xff;
+    var line_len: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b == 0) {
+            return .{
+                .code = .none,
+                .message = if (is_7bit) "7bit leaf body contains NUL byte" else "8bit leaf body contains NUL byte",
+            };
         }
-        pos = if (lf < bytes.len) lf + 1 else bytes.len;
+        if (b > max_byte) {
+            return .{
+                .code = .none,
+                .message = "7bit leaf body contains non-ASCII byte (>0x7F)",
+            };
+        }
+        if (b == '\r') {
+            if (i + 1 >= bytes.len or bytes[i + 1] != '\n') {
+                return .{
+                    .code = .bare_cr,
+                    .message = if (is_7bit) "7bit leaf body contains bare CR" else "8bit leaf body contains bare CR",
+                };
+            }
+            line_len = 0;
+            i += 2;
+            continue;
+        }
+        if (b == '\n') {
+            return .{
+                .code = .bare_lf,
+                .message = if (is_7bit) "7bit leaf body contains bare LF" else "8bit leaf body contains bare LF",
+            };
+        }
+        line_len += 1;
+        if (line_len > 998) {
+            return .{
+                .code = .line_too_long,
+                .message = if (is_7bit) "7bit leaf body exceeds 998-octet line limit" else "8bit leaf body exceeds 998-octet line limit",
+            };
+        }
+        i += 1;
     }
-    return false;
+    return .{
+        .code = .none,
+        .message = if (is_7bit) "leaf body violates 7bit CTE constraints" else "leaf body violates 8bit CTE constraints",
+    };
 }
 
 test "validateDoc reports warnings and errors without mutating doc and supports early stop" {
@@ -568,4 +613,50 @@ test "VULN-05: linear-time duplicate Content-ID detection across many children" 
     try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
     try std.testing.expectEqual(@as(usize, 1), st.dup_count);
     try std.testing.expect(elapsed_ms < 250);
+}
+
+test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
+    const Case = struct {
+        body: []const u8,
+        cte: abi_types.PantoCTE,
+        expected_code: abi_types.PantoDiagCode,
+        expected_msg_substr: []const u8,
+    };
+
+    const long_line: [999]u8 = @splat('a');
+    const cases = [_]Case{
+        .{ .body = "hello\nworld", .cte = .cte_7bit, .expected_code = .bare_lf, .expected_msg_substr = "bare LF" },
+        .{ .body = "hello\rworld", .cte = .cte_7bit, .expected_code = .bare_cr, .expected_msg_substr = "bare CR" },
+        .{ .body = "caf\xc3\xa9", .cte = .cte_7bit, .expected_code = .none, .expected_msg_substr = "non-ASCII" },
+        .{ .body = "a\x00b", .cte = .cte_7bit, .expected_code = .none, .expected_msg_substr = "NUL" },
+        .{ .body = &long_line, .cte = .cte_7bit, .expected_code = .line_too_long, .expected_msg_substr = "998" },
+        .{ .body = "caf\xc3\xa9\n", .cte = .cte_8bit, .expected_code = .bare_lf, .expected_msg_substr = "8bit leaf body contains bare LF" },
+    };
+
+    const Capture = struct {
+        code: abi_types.PantoDiagCode = .none,
+        msg: []const u8 = "",
+        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (diag.severity == .err) {
+                self.code = diag.code;
+                self.msg = diag.message.toSlice() orelse "";
+            }
+            return true;
+        }
+    };
+
+    for (cases) |tc| {
+        const doc = try doclib.Document.create(null, .leaf);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", "text/plain");
+        try doc.root.setBodyRaw(tc.body, tc.cte);
+
+        var cap = Capture{};
+        const res = validateDoc(doc, &Capture.cb, &cap);
+        try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, res.status);
+        try std.testing.expectEqual(tc.expected_code, cap.code);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg, tc.expected_msg_substr) != null);
+    }
 }
