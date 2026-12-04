@@ -127,8 +127,7 @@ pub const Serializer = struct {
                 switch (part.body) {
                     .empty, .raw => {},
                     .decoded => |bytes| {
-                        var null_sink = NullSink{};
-                        var nw = writerlib.Writer.init(null_sink.pantoWriter()) catch return Error.InvalidState;
+                        var nw = writerlib.Writer.nullWriter();
                         try ctelib.encode(part.cte(), bytes, &nw);
                     },
                 }
@@ -455,20 +454,6 @@ pub const Serializer = struct {
 
         const mime_ok = !opts.ensure_mime_version or part.findHeader("MIME-Version", 0) != null;
         return use_fast and mime_ok;
-    }
-};
-
-const NullSink = struct {
-    fn writeCb(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_types.PantoStatus {
-        return .ok;
-    }
-
-    fn pantoWriter(self: *@This()) abi_types.PantoWriter {
-        return .{
-            .struct_size = @sizeOf(abi_types.PantoWriter),
-            .ctx = self,
-            .write = &writeCb,
-        };
     }
 };
 
@@ -881,13 +866,11 @@ test "Serializer handles deep nested multiparts (depth=64) without exponential o
     // Depth 64 exercises both the 32-entry inline BoundaryMap and heap hash-map spillover.
     const doc_exp = try Helper.buildNested(64, true);
     defer doc_exp.destroy();
-    var sink_exp = NullSink{};
-    var w_exp = try writerlib.Writer.init(sink_exp.pantoWriter());
+    var w_exp = writerlib.Writer.nullWriter();
     try Serializer.writeDoc(doc_exp, .{ .canonicalize = true }, &w_exp);
 
     const doc_auto = try Helper.buildNested(64, false);
     defer doc_auto.destroy();
-    var sink_auto = NullSink{};
-    var w_auto = try writerlib.Writer.init(sink_auto.pantoWriter());
+    var w_auto = writerlib.Writer.nullWriter();
     try Serializer.writeDoc(doc_auto, .{}, &w_auto);
 }

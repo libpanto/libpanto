@@ -210,8 +210,7 @@ const Validator = struct {
     }
 
     fn validateLeafBody(self: *Validator, part: *const doclib.Part, cte: abi_types.PantoCTE) void {
-        var null_sink = NullSink{};
-        var nw = writerlib.Writer.init(null_sink.pantoWriter()) catch unreachable;
+        var nw = writerlib.Writer.nullWriter();
 
         switch (part.body) {
             .empty => {},
@@ -381,20 +380,6 @@ const Validator = struct {
             }
             self.validatePart(child);
         }
-    }
-};
-
-const NullSink = struct {
-    fn writeCb(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_types.PantoStatus {
-        return .ok;
-    }
-
-    fn pantoWriter(self: *@This()) abi_types.PantoWriter {
-        return .{
-            .struct_size = @sizeOf(abi_types.PantoWriter),
-            .ctx = self,
-            .write = &writeCb,
-        };
     }
 };
 

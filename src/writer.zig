@@ -10,6 +10,11 @@ const WriteError = error{
     WriteFailed,
 };
 
+// For null writer only
+fn noopWriteCallback(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) types.PantoStatus {
+    return .ok;
+}
+
 pub const Writer = struct {
     ctx: ?*anyopaque,
     write_fn: *const fn (ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) types.PantoStatus,
@@ -39,6 +44,14 @@ pub const Writer = struct {
         if (status != .ok) {
             return WriteError.WriteFailed;
         }
+    }
+
+    pub fn nullWriter() Writer {
+        return .{
+            .ctx = null,
+            .last_status = .ok,
+            .write_fn = &noopWriteCallback,
+        };
     }
 };
 
