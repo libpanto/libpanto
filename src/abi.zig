@@ -151,13 +151,9 @@ export fn panto_bytes_free(allocator: ?*const PantoAllocator, bytes: PantoBytes)
     }
 }
 
-export fn panto_cte_decode_to_writer(cte: PantoCTE, input: PantoSlice, writer: PantoWriter, err: ?*PantoError) PantoStatus {
-    if (err) |e| {
-        if (e.struct_size != @sizeOf(PantoError)) {
-            return .err_abi_mismatch;
-        }
-        // clear error so that it can't be reused between calls.
-        panto_error_init(e);
+fn cteTransformToWriter(is_encode: bool, cte: PantoCTE, input: PantoSlice, writer: PantoWriter, err: ?*PantoError) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
     }
 
     var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
@@ -166,7 +162,7 @@ export fn panto_cte_decode_to_writer(cte: PantoCTE, input: PantoSlice, writer: P
     };
 
     const s = input.toSlice() orelse return setError(err, PantoStatus.err_invalid_arg, "input slice pointer cannot be null");
-    const res = ctelib.decode(cte, s, &w);
+    const res = if (is_encode) ctelib.encode(cte, s, &w) else ctelib.decode(cte, s, &w);
 
     if (res) |_| {
         return PantoStatus.ok;
@@ -180,33 +176,12 @@ export fn panto_cte_decode_to_writer(cte: PantoCTE, input: PantoSlice, writer: P
     }
 }
 
+export fn panto_cte_decode_to_writer(cte: PantoCTE, input: PantoSlice, writer: PantoWriter, err: ?*PantoError) PantoStatus {
+    return cteTransformToWriter(false, cte, input, writer, err);
+}
+
 export fn panto_cte_encode_to_writer(cte: PantoCTE, input: PantoSlice, writer: PantoWriter, err: ?*PantoError) PantoStatus {
-    if (err) |e| {
-        if (e.struct_size != @sizeOf(PantoError)) {
-            return .err_abi_mismatch;
-        }
-        // clear error so that it can't be reused between calls.
-        panto_error_init(e);
-    }
-
-    var w = writerlib.Writer.init(writer) catch |e| return switch (e) {
-        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
-        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
-    };
-
-    const s = input.toSlice() orelse return setError(err, PantoStatus.err_invalid_arg, "input slice pointer cannot be null");
-    const res = ctelib.encode(cte, s, &w);
-
-    if (res) |_| {
-        return PantoStatus.ok;
-    } else |e| {
-        return switch (e) {
-            error.UnsupportedEncoding => setError(err, PantoStatus.err_unsupported_encoding, "unsupported encoding"),
-            error.EncodingViolation => setError(err, PantoStatus.err_encoding_violation, "encoding violation"),
-            error.WriteFailed => setError(err, w.last_status, "write callback failed"),
-            error.InvalidSyntax => setError(err, PantoStatus.err_syntax, "invalid syntax"),
-        };
-    }
+    return cteTransformToWriter(true, cte, input, writer, err);
 }
 
 // ========================================================================= //
@@ -462,113 +437,85 @@ export fn panto_doc_validate(
 //  Entity Tree Inspection & Mutation                                        //
 // ========================================================================= //
 
-export fn panto_part_kind(part: ?*const PantoPart) PantoPartKind {
-    const raw = part orelse return .leaf;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return .leaf;
-    }
-    return p.kind;
-}
+const invalid_span: PantoSpan = .{ .offset = 0, .len = 0, .valid = false };
 
-export fn panto_part_doc(part: ?*PantoPart) ?*PantoDoc {
+fn livePart(part: ?*PantoPart) ?*doclib.Part {
     const raw = part orelse return null;
     const p = doclib.Part.fromOpaque(raw);
     if (p.destroyed) {
         return null;
     }
-    return p.doc.toOpaque();
+    return p;
 }
 
-export fn panto_part_doc_const(part: ?*const PantoPart) ?*const PantoDoc {
+fn livePartConst(part: ?*const PantoPart) ?*const doclib.Part {
     const raw = part orelse return null;
     const p = doclib.Part.fromOpaqueConst(raw);
     if (p.destroyed) {
         return null;
     }
+    return p;
+}
+
+export fn panto_part_kind(part: ?*const PantoPart) PantoPartKind {
+    const p = livePartConst(part) orelse return .leaf;
+    return p.kind;
+}
+
+export fn panto_part_doc(part: ?*PantoPart) ?*PantoDoc {
+    const p = livePart(part) orelse return null;
+    return p.doc.toOpaque();
+}
+
+export fn panto_part_doc_const(part: ?*const PantoPart) ?*const PantoDoc {
+    const p = livePartConst(part) orelse return null;
     return p.doc.toOpaqueConst();
 }
 
 export fn panto_part_parent(part: ?*PantoPart) ?*PantoPart {
-    const raw = part orelse return null;
-    const self = doclib.Part.fromOpaque(raw);
-    if (self.destroyed) {
-        return null;
-    }
+    const self = livePart(part) orelse return null;
     const p = self.parent orelse return null;
     return p.toOpaque();
 }
 
 export fn panto_part_parent_const(part: ?*const PantoPart) ?*const PantoPart {
-    const raw = part orelse return null;
-    const self = doclib.Part.fromOpaqueConst(raw);
-    if (self.destroyed) {
-        return null;
-    }
+    const self = livePartConst(part) orelse return null;
     const p = self.parent orelse return null;
     return p.toOpaqueConst();
 }
 
 export fn panto_part_is_detached(part: ?*const PantoPart) bool {
-    const raw = part orelse return false;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return false;
-    }
+    const p = livePartConst(part) orelse return false;
     return p.isDetached();
 }
 
 export fn panto_part_is_dirty(part: ?*const PantoPart) bool {
-    const raw = part orelse return false;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return false;
-    }
+    const p = livePartConst(part) orelse return false;
     return p.dirty;
 }
 
 export fn panto_part_raw_span(part: ?*const PantoPart) PantoSpan {
-    const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return .{ .offset = 0, .len = 0, .valid = false };
-    }
+    const p = livePartConst(part) orelse return invalid_span;
     return p.raw_span;
 }
 
 export fn panto_part_header_span(part: ?*const PantoPart) PantoSpan {
-    const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return .{ .offset = 0, .len = 0, .valid = false };
-    }
+    const p = livePartConst(part) orelse return invalid_span;
     return p.header_span;
 }
 
 export fn panto_part_body_span(part: ?*const PantoPart) PantoSpan {
-    const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return .{ .offset = 0, .len = 0, .valid = false };
-    }
+    const p = livePartConst(part) orelse return invalid_span;
     return p.body_span;
 }
 
 export fn panto_part_child_count(part: ?*const PantoPart) usize {
-    const raw = part orelse return 0;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return 0;
-    }
+    const p = livePartConst(part) orelse return 0;
     return p.children.items.len;
 }
 
 export fn panto_part_child_at(part: ?*PantoPart, idx: usize) ?*PantoPart {
-    const raw = part orelse return null;
-    const p = doclib.Part.fromOpaque(raw);
-    if (p.destroyed) {
-        return null;
-    }
+    const p = livePart(part) orelse return null;
     const items = p.children.items;
     if (idx >= items.len) {
         return null;
@@ -702,11 +649,7 @@ export fn panto_part_move_child(
 // ========================================================================= //
 
 export fn panto_part_header_count(part: ?*const PantoPart) usize {
-    const raw = part orelse return 0;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return 0;
-    }
+    const p = livePartConst(part) orelse return 0;
     return p.headers.items.len;
 }
 
@@ -897,9 +840,8 @@ export fn panto_part_header_remove_all(
 // ========================================================================= //
 
 export fn panto_part_boundary(part: ?*const PantoPart) PantoSlice {
-    const raw = part orelse return PantoSlice.empty;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed or p.kind != .multipart) {
+    const p = livePartConst(part) orelse return PantoSlice.empty;
+    if (p.kind != .multipart) {
         return PantoSlice.empty;
     }
     return PantoSlice.fromSlice(p.boundary);
@@ -927,9 +869,8 @@ export fn panto_part_set_boundary(
 }
 
 export fn panto_part_preamble(part: ?*const PantoPart) PantoSlice {
-    const raw = part orelse return PantoSlice.empty;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed or p.kind != .multipart) {
+    const p = livePartConst(part) orelse return PantoSlice.empty;
+    if (p.kind != .multipart) {
         return PantoSlice.empty;
     }
     return PantoSlice.fromSlice(p.preamble);
@@ -957,9 +898,8 @@ export fn panto_part_set_preamble(
 }
 
 export fn panto_part_epilogue(part: ?*const PantoPart) PantoSlice {
-    const raw = part orelse return PantoSlice.empty;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed or p.kind != .multipart) {
+    const p = livePartConst(part) orelse return PantoSlice.empty;
+    if (p.kind != .multipart) {
         return PantoSlice.empty;
     }
     return PantoSlice.fromSlice(p.epilogue);
@@ -991,29 +931,17 @@ export fn panto_part_set_epilogue(
 // ========================================================================= //
 
 export fn panto_part_cte(part: ?*const PantoPart) PantoCTE {
-    const raw = part orelse return .cte_7bit;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return .cte_7bit;
-    }
+    const p = livePartConst(part) orelse return .cte_7bit;
     return p.cte();
 }
 
 export fn panto_part_cte_raw(part: ?*const PantoPart) PantoSlice {
-    const raw = part orelse return PantoSlice.empty;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return PantoSlice.empty;
-    }
+    const p = livePartConst(part) orelse return PantoSlice.empty;
     return PantoSlice.fromSlice(p.cteRaw());
 }
 
 export fn panto_part_body_raw(part: ?*const PantoPart) PantoSlice {
-    const raw = part orelse return PantoSlice.empty;
-    const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.destroyed) {
-        return PantoSlice.empty;
-    }
+    const p = livePartConst(part) orelse return PantoSlice.empty;
     return PantoSlice.fromSlice(p.bodyRaw());
 }
 
