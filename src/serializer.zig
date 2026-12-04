@@ -187,9 +187,14 @@ pub const Serializer = struct {
         } else {
             var saw_content_type = false;
             for (part.headers.items) |h| {
-                if (part.kind == .multipart and !saw_content_type and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
-                    saw_content_type = true;
-                    try writeContentTypeWithBoundary(h, resolved_boundary, opts, part.doc.source, w);
+                if (part.kind == .multipart and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
+                    if (!saw_content_type) {
+                        saw_content_type = true;
+                        try writeContentTypeWithBoundary(h, resolved_boundary, opts, part.doc.source, w);
+                    }
+                    // Drop duplicate Content-Type headers on dirty/canonicalized multipart writes so
+                    // a stale colliding boundary is never emitted on a second Content-Type line.
+                    continue;
                 } else if (!opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
                     try w.writeAll(part.doc.source[h.span.offset..][0..h.span.len]);
                 } else {

@@ -98,6 +98,8 @@ const Validator = struct {
         }
 
         // Validate headers
+        var ct_count: usize = 0;
+        var cte_count: usize = 0;
         for (part.headers.items) |h| {
             if (self.stopped) {
                 return;
@@ -121,6 +123,31 @@ const Validator = struct {
                     part,
                     .err_invalid_header,
                 );
+            }
+            if (headerlib.Header.eqlIgnoreCase(h.name, "Content-Type")) {
+                ct_count += 1;
+                if (ct_count > 1) {
+                    self.emit(
+                        .malformed_header,
+                        .err,
+                        h.span,
+                        "duplicate Content-Type header",
+                        part,
+                        .err_invalid_header,
+                    );
+                }
+            } else if (headerlib.Header.eqlIgnoreCase(h.name, "Content-Transfer-Encoding")) {
+                cte_count += 1;
+                if (cte_count > 1) {
+                    self.emit(
+                        .malformed_header,
+                        .err,
+                        h.span,
+                        "duplicate Content-Transfer-Encoding header",
+                        part,
+                        .err_invalid_header,
+                    );
+                }
             }
         }
 

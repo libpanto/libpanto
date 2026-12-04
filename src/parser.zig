@@ -264,6 +264,11 @@ pub const Parser = struct {
             h.value = try headerlib.Header.unfold(self.doc.arena.allocator(), h.raw_value);
         }
 
+        // RFC 2045 Sections 5 & 6: Content-Type and Content-Transfer-Encoding are single-occurrence
+        // headers; duplicates are a primary MIME smuggling vector.
+        try self.checkDuplicateSingletonHeader(part, "Content-Type", "duplicate Content-Type header");
+        try self.checkDuplicateSingletonHeader(part, "Content-Transfer-Encoding", "duplicate Content-Transfer-Encoding header");
+
         part.raw_span = .{ .offset = base_offset, .len = bytes.len, .valid = true };
         part.header_span = .{ .offset = base_offset, .len = header_end, .valid = true };
         part.body_span = .{ .offset = base_offset + body_start, .len = bytes.len - body_start, .valid = true };
@@ -452,6 +457,30 @@ pub const Parser = struct {
                     .part = part,
                 }) catch return Error.OutOfMemory;
             }
+        }
+    }
+
+    fn checkDuplicateSingletonHeader(
+        self: *Parser,
+        part: *const doclib.Part,
+        name: []const u8,
+        msg: []const u8,
+    ) Error!void {
+        const first = part.findHeader(name, 0) orelse return;
+        var dup_opt = part.findHeader(name, first + 1);
+        while (dup_opt) |dup_idx| {
+            const dup_h = part.headers.items[dup_idx];
+            if (self.opts.mode == .strict) {
+                return self.fail(Error.InvalidSyntax, dup_h.span.offset, msg);
+            }
+            self.doc.addDiagnostic(.{
+                .code = .malformed_header,
+                .severity = .warning,
+                .span = dup_h.span,
+                .message = msg,
+                .part = part,
+            }) catch return Error.OutOfMemory;
+            dup_opt = part.findHeader(name, dup_idx + 1);
         }
     }
 
@@ -1033,4 +1062,74 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
             "Content-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj",
         },
     });
+}
+
+test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
+    const serializerlib = @import("serializer.zig");
+    const validatelib = @import("validate.zig");
+    const writerlib = @import("writer.zig");
+
+    // 1. Duplicate Content-Type must fail in strict mode, warn in lenient mode, and fail validateDoc
+    const dup_ct =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "Content-Type: multipart/mixed; boundary=\"smuggled\"\r\n" ++
+        "\r\n" ++
+        "plain or multipart?";
+    try std.testing.expectError(Error.InvalidSyntax, parse(dup_ct, .{ .mode = .strict }, true, null));
+
+    const doc_ct = try parse(dup_ct, .{ .mode = .lenient }, true, null);
+    defer doc_ct.destroy();
+    try std.testing.expect(doc_ct.diagnostics.items.len >= 1);
+    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_ct.diagnostics.items[0].code);
+    try std.testing.expectEqual(abi_types.PantoStatus.err_invalid_header, validatelib.validateDoc(doc_ct, null, null).status);
+
+    // 2. Duplicate Content-Transfer-Encoding must fail in strict mode, warn in lenient mode, and fail validateDoc
+    const dup_cte =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "Content-Transfer-Encoding: 7bit\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "YWJj";
+    try std.testing.expectError(Error.InvalidSyntax, parse(dup_cte, .{ .mode = .strict }, true, null));
+
+    const doc_cte = try parse(dup_cte, .{ .mode = .lenient }, true, null);
+    defer doc_cte.destroy();
+    try std.testing.expect(doc_cte.diagnostics.items.len >= 1);
+    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_cte.diagnostics.items[0].code);
+    try std.testing.expectEqual(abi_types.PantoStatus.err_invalid_header, validatelib.validateDoc(doc_cte, null, null).status);
+
+    // 3. Serializer must not leave a stale colliding boundary on a duplicate Content-Type header
+    const doc_mp = try doclib.Document.create(null, .multipart);
+    defer doc_mp.destroy();
+    try doc_mp.root.addHeader("Content-Type", "multipart/mixed; boundary=\"collide\"");
+    try doc_mp.root.addHeader("Content-Type", "multipart/mixed; boundary=\"collide\"");
+    try doc_mp.root.setBoundary("collide");
+
+    const child = try doc_mp.createPart(.leaf);
+    try child.setBodyRaw("body with --collide inside", .cte_7bit);
+    try doc_mp.root.insertChild(0, child);
+
+    const Sink = struct {
+        buf: [1024]u8 = @splat(0),
+        len: usize = 0,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+    };
+    var sink = Sink{};
+    var w = try writerlib.Writer.init(.{
+        .struct_size = @sizeOf(abi_types.PantoWriter),
+        .ctx = &sink,
+        .write = &Sink.writeCb,
+    });
+    try serializerlib.Serializer.writeDoc(doc_mp, .{ .regenerate_colliding_boundary = true }, &w);
+    const out = sink.buf[0..sink.len];
+    try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"----=_Part_00000001\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"collide\"") == null);
 }
