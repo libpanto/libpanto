@@ -1,5 +1,7 @@
 //! C ABI types mirroring include/panto.h.
 
+const std = @import("std");
+
 pub const PantoStatus = enum(u32) {
     ok = 0,
     err_invalid_arg = 1,
@@ -151,6 +153,7 @@ pub const PantoSlice = extern struct {
         }
 
         if (self.ptr) |p| {
+            _ = std.math.add(usize, @intFromPtr(p), self.len) catch return null;
             return p[0..self.len];
         } else {
             return null;

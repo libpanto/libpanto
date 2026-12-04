@@ -85,7 +85,27 @@ pub const BackingAllocator = struct {
         };
 
         const raw_addr = @intFromPtr(raw_ptr);
-        const aligned_addr = std.mem.alignForward(usize, raw_addr + @sizeOf(usize), align_bytes);
+        const end_addr = std.math.add(usize, raw_addr, total) catch {
+            a.free.?(a.ctx, raw_ptr);
+            return null;
+        };
+        const min_aligned = std.math.add(usize, raw_addr, @sizeOf(usize)) catch {
+            a.free.?(a.ctx, raw_ptr);
+            return null;
+        };
+        const mask = align_bytes - 1;
+        const aligned_addr = (std.math.add(usize, min_aligned, mask) catch {
+            a.free.?(a.ctx, raw_ptr);
+            return null;
+        }) & ~mask;
+        const payload_end = std.math.add(usize, aligned_addr, len) catch {
+            a.free.?(a.ctx, raw_ptr);
+            return null;
+        };
+        if (payload_end > end_addr) {
+            a.free.?(a.ctx, raw_ptr);
+            return null;
+        }
         const header_ptr: *usize = @ptrFromInt(aligned_addr - @sizeOf(usize));
         header_ptr.* = raw_addr;
         return @ptrFromInt(aligned_addr);

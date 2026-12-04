@@ -102,6 +102,34 @@ export fn panto_write_options_init(opts: ?*PantoWriteOptions) void {
     };
 }
 
+fn allocOwnedBytes(backing: *const alloclib.BackingAllocator, data: []const u8) error{OutOfMemory}!PantoBytes {
+    if (data.len == 0) {
+        return .{ .ptr = null, .len = 0 };
+    }
+
+    if (backing.custom_allocator) |custom| {
+        // Allocate raw unheaded buffer directly via C alloc so panto_bytes_free works 1:1.
+        const raw_ptr = custom.alloc.?(custom.ctx, data.len) orelse {
+            return error.OutOfMemory;
+        };
+        const dst: [*]u8 = @ptrCast(raw_ptr);
+        @memcpy(dst[0..data.len], data);
+        return .{ .ptr = dst, .len = data.len };
+    } else {
+        // Prefix smp_allocator buffers with a usize total-length header so panto_bytes_free(NULL, ...)
+        // depends only on bytes.ptr and never corrupts slab metadata if the caller mutates bytes.len.
+        const total = std.math.add(usize, @sizeOf(usize), data.len) catch {
+            return error.OutOfMemory;
+        };
+        const raw = try std.heap.smp_allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(usize)), total);
+        const header: *usize = @ptrCast(@alignCast(raw.ptr));
+        header.* = total;
+        const payload: [*]u8 = raw.ptr + @sizeOf(usize);
+        @memcpy(payload[0..data.len], data);
+        return .{ .ptr = payload, .len = data.len };
+    }
+}
+
 export fn panto_bytes_free(allocator: ?*const PantoAllocator, bytes: PantoBytes) void {
     const ptr = bytes.ptr orelse return;
 
@@ -115,7 +143,11 @@ export fn panto_bytes_free(allocator: ?*const PantoAllocator, bytes: PantoBytes)
             free_fn(a.ctx, ptr);
         }
     } else {
-        std.heap.smp_allocator.free(ptr[0..bytes.len]);
+        const base_addr = @intFromPtr(ptr) - @sizeOf(usize);
+        const header: *const usize = @ptrFromInt(base_addr);
+        const total = header.*;
+        const raw: [*]align(@alignOf(usize)) u8 = @ptrFromInt(base_addr);
+        std.heap.smp_allocator.free(raw[0..total]);
     }
 }
 
@@ -996,24 +1028,9 @@ export fn panto_part_decode_body_to_bytes(
         return mapDocError(err, e);
     };
 
-    if (collect.list.items.len == 0) {
-        return .ok;
-    }
-
-    if (backing.custom_allocator) |custom| {
-        // Allocate raw unheaded buffer directly via C alloc so panto_bytes_free works 1:1.
-        const raw_ptr = custom.alloc.?(custom.ctx, collect.list.items.len) orelse {
-            return setError(err, .err_oom, "out of memory");
-        };
-        const dst: [*]u8 = @ptrCast(raw_ptr);
-        @memcpy(dst[0..collect.list.items.len], collect.list.items);
-        out.* = .{ .ptr = dst, .len = collect.list.items.len };
-    } else {
-        const owned = collect.list.toOwnedSlice(scratch_alloc) catch {
-            return setError(err, .err_oom, "out of memory");
-        };
-        out.* = .{ .ptr = owned.ptr, .len = owned.len };
-    }
+    out.* = allocOwnedBytes(&backing, collect.list.items) catch {
+        return setError(err, .err_oom, "out of memory");
+    };
 
     return .ok;
 }
@@ -1151,23 +1168,9 @@ export fn panto_doc_write_to_bytes(
         return mapSerializerError(err, e, &w);
     };
 
-    if (collect.list.items.len == 0) {
-        return .ok;
-    }
-
-    if (backing.custom_allocator) |custom| {
-        const raw_ptr = custom.alloc.?(custom.ctx, collect.list.items.len) orelse {
-            return setError(err, .err_oom, "out of memory");
-        };
-        const dst: [*]u8 = @ptrCast(raw_ptr);
-        @memcpy(dst[0..collect.list.items.len], collect.list.items);
-        out.* = .{ .ptr = dst, .len = collect.list.items.len };
-    } else {
-        const owned = collect.list.toOwnedSlice(scratch_alloc) catch {
-            return setError(err, .err_oom, "out of memory");
-        };
-        out.* = .{ .ptr = owned.ptr, .len = owned.len };
-    }
+    out.* = allocOwnedBytes(&backing, collect.list.items) catch {
+        return setError(err, .err_oom, "out of memory");
+    };
 
     return .ok;
 }
@@ -1384,8 +1387,9 @@ test "panto_bytes_free" {
     panto_bytes_free(null, .{ .ptr = null, .len = 16 });
 
     // Default allocator path (allocator == null).
-    const default_buf = try std.heap.smp_allocator.alloc(u8, 32);
-    panto_bytes_free(null, .{ .ptr = default_buf.ptr, .len = default_buf.len });
+    const default_backing = try alloclib.BackingAllocator.init(null);
+    const default_buf = try allocOwnedBytes(&default_backing, "0123456789abcdef0123456789abcdef");
+    panto_bytes_free(null, default_buf);
 
     // Custom allocator path.
     const MockCtx = struct {
@@ -2068,6 +2072,63 @@ test "C ABI validation: panto_doc_validate" {
     try std.testing.expectEqual(PantoStatus.err_syntax, panto_doc_validate(doc, &State.onDiag, &st, &err));
     try std.testing.expect(st.saw_missing_mime);
     try std.testing.expect(st.saw_invalid_qp);
+}
+
+test "VULN-06: C ABI memory-safety guards for PantoSlice, BackingAllocator, and panto_bytes_free" {
+    // 1. PantoSlice.toSlice rejects address-space wraparound (ptr + len overflow).
+    var byte: u8 = 0x41;
+    const bad_slice = PantoSlice{
+        .ptr = @ptrCast(&byte),
+        .len = std.math.maxInt(usize),
+    };
+    try std.testing.expect(bad_slice.toSlice() == null);
+
+    // 2. BackingAllocator rejects wrapping pointer (e.g. MAP_FAILED == (void*)-1) with OOM and frees it.
+    const BadAllocCtx = struct {
+        freed_count: usize = 0,
+
+        fn allocCb(_: ?*anyopaque, _: usize) callconv(.c) ?*anyopaque {
+            return @ptrFromInt(std.math.maxInt(usize));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.freed_count += 1;
+        }
+    };
+    var bad_ctx = BadAllocCtx{};
+    const bad_c_alloc = PantoAllocator{
+        .struct_size = @sizeOf(PantoAllocator),
+        .ctx = &bad_ctx,
+        .alloc = &BadAllocCtx.allocCb,
+        .realloc = null,
+        .free = &BadAllocCtx.freeCb,
+    };
+    var backing = try alloclib.BackingAllocator.init(&bad_c_alloc);
+    try std.testing.expectError(error.OutOfMemory, backing.allocator().alloc(u8, 16));
+    try std.testing.expectEqual(@as(usize, 1), bad_ctx.freed_count);
+
+    // 3. panto_bytes_free(null, bytes) safely frees even if caller mutates bytes.len.
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_new(null, .leaf, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const root = panto_doc_root(doc).?;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_add(root, PantoSlice.fromSlice("Subject"), PantoSlice.fromSlice("test"), &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_body_raw(root, PantoSlice.fromSlice("hello world payload for size-class check"), .cte_7bit, &err));
+
+    var wire: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_write_to_bytes(doc, null, null, &wire, &err));
+    try std.testing.expect(wire.ptr != null and wire.len > 32);
+
+    // Mutate bytes.len (simulating C caller trimming/zeroing len before free) and verify
+    // the leading usize header holds the true allocation size.
+    const orig_len = wire.len;
+    wire.len = 0;
+    panto_bytes_free(null, wire);
+    _ = orig_len;
 }
 
 test {
