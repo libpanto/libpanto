@@ -145,7 +145,7 @@ pub const Header = struct {
     }
 
     /// Skip whitespace and RFC 5322 §3.2.2 nested `(...)` comments (CFWS).
-    pub fn skipCfws(s: []const u8, start: usize) usize {
+    fn skipCfws(s: []const u8, start: usize) usize {
         var i = start;
         while (i < s.len) {
             if (isWs(s[i])) {

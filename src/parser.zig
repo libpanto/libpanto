@@ -23,7 +23,7 @@ pub const Options = struct {
     max_line_bytes: usize = 0, // 0 -> 64 * 1024 in lenient, or 998 in strict
     max_total_bytes: usize = 256 * 1024 * 1024,
 
-    pub fn effectiveMaxLineBytes(o: Options) usize {
+    fn effectiveMaxLineBytes(o: Options) usize {
         if (o.max_line_bytes > 0) {
             return o.max_line_bytes;
         }
@@ -130,7 +130,7 @@ pub const Parser = struct {
         return .{ .line = line, .column = col };
     }
 
-    pub fn parseEntity(self: *Parser, part: *doclib.Part, base_offset: usize, bytes: []const u8, depth: u32) Error!void {
+    fn parseEntity(self: *Parser, part: *doclib.Part, base_offset: usize, bytes: []const u8, depth: u32) Error!void {
         if (self.opts.max_depth > 0 and depth > self.opts.max_depth) {
             return self.fail(Error.LimitExceeded, base_offset, "max_depth limit exceeded");
         }
@@ -532,7 +532,7 @@ pub const Parser = struct {
     }
 
     // Scans a single line starting at `pos` in `bytes`.
-    pub fn nextLine(
+    fn nextLine(
         self: *Parser,
         bytes: []const u8,
         pos: usize,

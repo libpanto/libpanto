@@ -243,7 +243,7 @@ pub const Part = struct {
         return self.parent == null and self.doc.root != self;
     }
 
-    pub fn markDirty(self: *Part) void {
+    fn markDirty(self: *Part) void {
         var cur: ?*Part = self;
         while (cur) |node| {
             node.dirty = true;

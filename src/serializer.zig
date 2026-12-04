@@ -22,7 +22,7 @@ pub const Options = struct {
     regenerate_colliding_boundary: bool = false,
     line_ending: abi_types.PantoLineEnding = .preserve,
 
-    pub fn eol(self: Options) []const u8 {
+    fn eol(self: Options) []const u8 {
         return switch (self.line_ending) {
             .preserve, .crlf => "\r\n",
             .lf => "\n",
