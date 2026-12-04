@@ -648,36 +648,18 @@ test "Parser parses leaf message with lossless round-trip and surgical edit" {
     try std.testing.expectEqualStrings("RAW BODY\r\n", doc.root.bodyRaw());
     try std.testing.expect(!doc.root.dirty);
 
-    const Sink = struct {
-        buf: [512]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-    };
-
     // 1. Byte-for-byte lossless round-trip
-    var sink1 = Sink{};
-    var w1 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink1,
-        .write = &Sink.writeCb,
-    });
+    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink1.deinit();
+    var w1 = sink1.writer();
     try serializerlib.Serializer.writeDoc(doc, .{}, &w1);
-    try std.testing.expectEqualStrings(raw, sink1.buf[0..sink1.len]);
+    try std.testing.expectEqualStrings(raw, sink1.items());
 
     // 2. Surgical edit: adding a header preserves original header spacing, folding, and body verbatim
     try doc.root.addHeader("X-Added", "1");
-    var sink2 = Sink{};
-    var w2 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink2,
-        .write = &Sink.writeCb,
-    });
+    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink2.deinit();
+    var w2 = sink2.writer();
     try serializerlib.Serializer.writeDoc(doc, .{}, &w2);
     try std.testing.expectEqualStrings(
         "x-custom:   verbatim\r\n" ++
@@ -687,7 +669,7 @@ test "Parser parses leaf message with lossless round-trip and surgical edit" {
             "X-Added: 1\r\n" ++
             "\r\n" ++
             "RAW BODY\r\n",
-        sink2.buf[0..sink2.len],
+        sink2.items(),
     );
 }
 
@@ -771,38 +753,20 @@ test "Parser parses multipart with preamble, epilogue, nested multiparts, and su
     try std.testing.expectEqual(abi_types.PantoPartKind.leaf, att.kind);
     try std.testing.expectEqualStrings("YWJj", att.bodyRaw());
 
-    const Sink = struct {
-        buf: [1024]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-    };
-
     // 1. Byte-for-byte lossless round-trip
-    var sink1 = Sink{};
-    var w1 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink1,
-        .write = &Sink.writeCb,
-    });
+    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink1.deinit();
+    var w1 = sink1.writer();
     try serializerlib.Serializer.writeDoc(doc, .{}, &w1);
-    try std.testing.expectEqualStrings(raw, sink1.buf[0..sink1.len]);
+    try std.testing.expectEqualStrings(raw, sink1.items());
 
     // 2. Surgical edit on inner plain leaf preserves sibling HTML's weird spacing & outer attachment verbatim
     try alt.children.items[0].setBodyRaw("UPDATED", .cte_7bit);
-    var sink2 = Sink{};
-    var w2 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink2,
-        .write = &Sink.writeCb,
-    });
+    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink2.deinit();
+    var w2 = sink2.writer();
     try serializerlib.Serializer.writeDoc(doc, .{}, &w2);
-    const edited = sink2.buf[0..sink2.len];
+    const edited = sink2.items();
     try std.testing.expect(std.mem.indexOf(u8, edited, "UPDATED") != null);
     try std.testing.expect(std.mem.indexOf(u8, edited, "x-keep:   spacing\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, edited, "YWJj") != null);
@@ -921,25 +885,11 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
 
     // Mutate root header -> dirty serialize must still keep the blank line after "Preamble line\r\n"
     try doc_mp.root.addHeader("X-Test", "1");
-    const Sink = struct {
-        buf: [1024]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-    };
-    var sink = Sink{};
-    var w = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink,
-        .write = &Sink.writeCb,
-    });
+    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink.deinit();
+    var w = sink.writer();
     try serializerlib.Serializer.writeDoc(doc_mp, .{}, &w);
-    try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Preamble line\r\n\r\n--real\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.items(), "Preamble line\r\n\r\n--real\r\n") != null);
 
     // 4. RFC 2046 Section 5.1.5: multipart/digest untyped child defaults to message/rfc822
     const digest =
@@ -982,36 +932,6 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
     const validatelib = @import("validate.zig");
     const writerlib = @import("writer.zig");
 
-    const DynSink = struct {
-        alloc: std.mem.Allocator,
-        list: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.list.deinit(self.alloc);
-        }
-
-        fn reset(self: *@This()) void {
-            self.list.clearRetainingCapacity();
-        }
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (len == 0) {
-                return .ok;
-            }
-            self.list.appendSlice(self.alloc, data.?[0..len]) catch return .err_oom;
-            return .ok;
-        }
-
-        fn pantoWriter(self: *@This()) abi_types.PantoWriter {
-            return .{
-                .struct_size = @sizeOf(abi_types.PantoWriter),
-                .ctx = self,
-                .write = &writeCb,
-            };
-        }
-    };
-
     const Context = struct {
         fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
             var buf: [8192]u8 = undefined;
@@ -1028,22 +948,22 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
 
                 _ = validatelib.validateDoc(doc, null, null);
 
-                var sink = DynSink{ .alloc = std.testing.allocator };
+                var sink = writerlib.ByteCollector.init(std.testing.allocator);
                 defer sink.deinit();
-                var w = try writerlib.Writer.init(sink.pantoWriter());
+                var w = sink.writer();
 
                 // Lossless write must either return an expected serializer error (e.g. illegal composite CTE)
                 // or reproduce the exact input bytes verbatim.
                 if (serializerlib.Serializer.writeDoc(doc, .{}, &w)) |_| {
-                    try std.testing.expectEqualSlices(u8, input, sink.list.items);
+                    try std.testing.expectEqualSlices(u8, input, sink.items());
                 } else |_| {}
 
                 // Canonical write must never panic.
-                sink.reset();
+                var nw = writerlib.Writer.nullWriter();
                 serializerlib.Serializer.writeDoc(doc, .{
                     .canonicalize = true,
                     .regenerate_colliding_boundary = true,
-                }, &w) catch {};
+                }, &nw) catch {};
             } else |_| {}
 
             // Strict mode must also never panic or leak.
@@ -1118,25 +1038,11 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     try child.setBodyRaw("body with --collide inside", .cte_7bit);
     try doc_mp.root.insertChild(0, child);
 
-    const Sink = struct {
-        buf: [1024]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-    };
-    var sink = Sink{};
-    var w = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink,
-        .write = &Sink.writeCb,
-    });
+    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink.deinit();
+    var w = sink.writer();
     try serializerlib.Serializer.writeDoc(doc_mp, .{ .regenerate_colliding_boundary = true }, &w);
-    const out = sink.buf[0..sink.len];
+    const out = sink.items();
     try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"----=_Part_00000001\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"collide\"") == null);
 }
@@ -1165,42 +1071,16 @@ test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
     try std.testing.expectEqualStrings("attached payload", doc.root.children.items[0].bodyRaw());
 
     // Lossless round-trip preserves original bytes verbatim
-    const Sink = struct {
-        buf: [512]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-    };
-    var sink = Sink{};
-    var w = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink,
-        .write = &Sink.writeCb,
-    });
+    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink.deinit();
+    var w = sink.writer();
     try serializerlib.Serializer.writeDoc(doc, .{}, &w);
-    try std.testing.expectEqualStrings(msg, sink.buf[0..sink.len]);
+    try std.testing.expectEqualStrings(msg, sink.items());
 }
 
 test "VULN-04: header parameter and control-byte injection on dirty/canonical serialization" {
     const serializerlib = @import("serializer.zig");
     const writerlib = @import("writer.zig");
-
-    const Sink = struct {
-        buf: [1024]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-    };
 
     // 1. Unquoted parameter value must stop at '"' and other tspecials (no parameter injection).
     const p = headerlib.Header.findParam("multipart/mixed; boundary=a\"; evil=\"1", "boundary").?;
@@ -1223,24 +1103,18 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
     try doc_b.root.children.items[0].setBodyRaw("updated", .cte_7bit);
 
     // Without regeneration: must fail pre-flight with InvalidSyntax and 0 bytes written.
-    var sink1 = Sink{};
-    var w1 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink1,
-        .write = &Sink.writeCb,
-    });
+    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink1.deinit();
+    var w1 = sink1.writer();
     try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_b, .{}, &w1));
-    try std.testing.expectEqual(@as(usize, 0), sink1.len);
+    try std.testing.expectEqual(@as(usize, 0), sink1.items().len);
 
     // With regeneration: must replace invalid boundary with a clean generated one.
-    var sink2 = Sink{};
-    var w2 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink2,
-        .write = &Sink.writeCb,
-    });
+    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink2.deinit();
+    var w2 = sink2.writer();
     try serializerlib.Serializer.writeDoc(doc_b, .{ .regenerate_colliding_boundary = true }, &w2);
-    const out2 = sink2.buf[0..sink2.len];
+    const out2 = sink2.items();
     try std.testing.expect(std.mem.indexOf(u8, out2, "boundary=\"----=_Part_00000001\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out2, "a\rb") == null);
 
@@ -1254,12 +1128,9 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
     const doc_ctl = try parse(ctl_msg, .{ .mode = .lenient }, true, null);
     defer doc_ctl.destroy();
 
-    var sink3 = Sink{};
-    var w3 = try writerlib.Writer.init(.{
-        .struct_size = @sizeOf(abi_types.PantoWriter),
-        .ctx = &sink3,
-        .write = &Sink.writeCb,
-    });
+    var sink3 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink3.deinit();
+    var w3 = sink3.writer();
     try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_ctl, .{ .canonicalize = true }, &w3));
-    try std.testing.expectEqual(@as(usize, 0), sink3.len);
+    try std.testing.expectEqual(@as(usize, 0), sink3.items().len);
 }
