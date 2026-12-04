@@ -302,24 +302,57 @@ const Validator = struct {
             }
         }
 
-        // Check for duplicate Content-ID among direct children (zero-allocation).
+        // Check for duplicate Content-ID among direct children in O(P * H) time.
+        // Uses a 32-entry stack buffer for typical multiparts (zero heap allocation)
+        // and spills to a temporary StringHashMapUnmanaged on smp_allocator for larger multiparts.
         const children = part.children.items;
-        var i: usize = 0;
-        while (i < children.len and !self.stopped) : (i += 1) {
-            const cid_i = getContentId(children[i]) orelse continue;
-            var j: usize = 0;
-            while (j < i) : (j += 1) {
-                const cid_j = getContentId(children[j]) orelse continue;
-                if (std.mem.eql(u8, cid_i, cid_j)) {
+        if (children.len <= 32) {
+            var seen_buf: [32][]const u8 = undefined;
+            var seen_len: usize = 0;
+            for (children) |child| {
+                if (self.stopped) {
+                    break;
+                }
+                const cid = getContentId(child) orelse continue;
+                var duplicate = false;
+                for (seen_buf[0..seen_len]) |prev| {
+                    if (std.mem.eql(u8, cid, prev)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
                     self.emit(
                         .duplicate_content_id,
                         .warning,
-                        children[i].header_span,
+                        child.header_span,
                         "duplicate Content-ID among multipart children",
-                        children[i],
+                        child,
                         .ok,
                     );
+                } else {
+                    seen_buf[seen_len] = cid;
+                    seen_len += 1;
+                }
+            }
+        } else {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(std.heap.smp_allocator);
+            for (children) |child| {
+                if (self.stopped) {
                     break;
+                }
+                const cid = getContentId(child) orelse continue;
+                const gop = seen.getOrPut(std.heap.smp_allocator, cid) catch break;
+                if (gop.found_existing) {
+                    self.emit(
+                        .duplicate_content_id,
+                        .warning,
+                        child.header_span,
+                        "duplicate Content-ID among multipart children",
+                        child,
+                        .ok,
+                    );
                 }
             }
         }
@@ -488,4 +521,51 @@ test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 
     var st = State{};
     try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validateDoc(doc, &State.cb, &st).status);
     try std.testing.expect(st.saw_long);
+}
+
+test "VULN-05: linear-time duplicate Content-ID detection across many children" {
+    const doc = try doclib.Document.create(null, .multipart);
+    defer doc.destroy();
+    try doc.root.addHeader("MIME-Version", "1.0");
+    try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"b_perf\"");
+    try doc.root.setBoundary("b_perf");
+
+    const num_children: usize = 1500;
+    const filler_headers: usize = 40;
+    var cid_buf: [64]u8 = undefined;
+
+    for (0..num_children) |i| {
+        const child = try doc.createPart(.leaf);
+        for (0..filler_headers) |_| {
+            try child.addHeader("X-Filler", "val");
+        }
+        const cid = if (i == num_children - 1)
+            "<id-42@example.com>"
+        else
+            try std.fmt.bufPrint(&cid_buf, "<id-{d}@example.com>", .{i});
+        try child.addHeader("Content-ID", cid);
+        try child.setBodyRaw("ok", .cte_7bit);
+        try doc.root.insertChild(i, child);
+    }
+
+    const State = struct {
+        dup_count: usize = 0,
+        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (diag.code == .duplicate_content_id) {
+                self.dup_count += 1;
+            }
+            return true;
+        }
+    };
+
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    var st = State{};
+    const res = validateDoc(doc, &State.cb, &st);
+    const elapsed_ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+    const elapsed_ms = @divTrunc(elapsed_ns, std.time.ns_per_ms);
+
+    try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+    try std.testing.expectEqual(@as(usize, 1), st.dup_count);
+    try std.testing.expect(elapsed_ms < 250);
 }
