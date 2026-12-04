@@ -55,6 +55,42 @@ pub const Writer = struct {
     }
 };
 
+pub const ByteCollector = struct {
+    alloc: std.mem.Allocator,
+    list: std.ArrayList(u8) = .empty,
+
+    pub fn init(alloc: std.mem.Allocator) ByteCollector {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *ByteCollector) void {
+        self.list.deinit(self.alloc);
+    }
+
+    pub fn items(self: *const ByteCollector) []const u8 {
+        return self.list.items;
+    }
+
+    pub fn writer(self: *ByteCollector) Writer {
+        return .{
+            .ctx = self,
+            .write_fn = &writeCb,
+            .last_status = .ok,
+        };
+    }
+
+    fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) types.PantoStatus {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (len == 0) {
+            return .ok;
+        }
+        self.list.appendSlice(self.alloc, data.?[0..len]) catch {
+            return .err_oom;
+        };
+        return .ok;
+    }
+};
+
 test "Writer.init validation" {
     const noop = struct {
         fn cb(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) types.PantoStatus {
@@ -126,4 +162,15 @@ test "Writer.writeAll forwards bytes and handles errors" {
     try std.testing.expectError(WriteError.WriteFailed, w.writeAll("!"));
     try std.testing.expectEqual(@as(usize, 3), sink.calls);
     try std.testing.expectEqual(types.PantoStatus.err_io, w.last_status);
+}
+
+test "ByteCollector accumulates written bytes" {
+    var collector = ByteCollector.init(std.testing.allocator);
+    defer collector.deinit();
+
+    var w = collector.writer();
+    try w.writeAll("");
+    try w.writeAll("hello ");
+    try w.writeAll("panto");
+    try std.testing.expectEqualStrings("hello panto", collector.items());
 }

@@ -1068,30 +1068,9 @@ export fn panto_part_decode_body_to_bytes(
     };
     const scratch_alloc = backing.allocator();
 
-    const CollectCtx = struct {
-        alloc: std.mem.Allocator,
-        list: std.ArrayList(u8) = .empty,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (len == 0) {
-                return .ok;
-            }
-            self.list.appendSlice(self.alloc, data.?[0..len]) catch {
-                return .err_oom;
-            };
-            return .ok;
-        }
-    };
-
-    var collect: CollectCtx = .{ .alloc = scratch_alloc };
-    defer collect.list.deinit(scratch_alloc);
-
-    var w = writerlib.Writer.init(.{
-        .struct_size = @sizeOf(PantoWriter),
-        .ctx = &collect,
-        .write = &CollectCtx.writeCb,
-    }) catch unreachable;
+    var collect = writerlib.ByteCollector.init(scratch_alloc);
+    defer collect.deinit();
+    var w = collect.writer();
 
     doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w) catch |e| {
         if (e == error.WriteFailed) {
@@ -1100,7 +1079,7 @@ export fn panto_part_decode_body_to_bytes(
         return mapDocError(err, e);
     };
 
-    out.* = allocOwnedBytes(&backing, collect.list.items) catch {
+    out.* = allocOwnedBytes(&backing, collect.items()) catch {
         return setError(err, .err_oom, "out of memory");
     };
 
@@ -1211,36 +1190,15 @@ export fn panto_doc_write_to_bytes(
     };
     const scratch_alloc = backing.allocator();
 
-    const CollectCtx = struct {
-        alloc: std.mem.Allocator,
-        list: std.ArrayList(u8) = .empty,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (len == 0) {
-                return .ok;
-            }
-            self.list.appendSlice(self.alloc, data.?[0..len]) catch {
-                return .err_oom;
-            };
-            return .ok;
-        }
-    };
-
-    var collect: CollectCtx = .{ .alloc = scratch_alloc };
-    defer collect.list.deinit(scratch_alloc);
-
-    var w = writerlib.Writer.init(.{
-        .struct_size = @sizeOf(PantoWriter),
-        .ctx = &collect,
-        .write = &CollectCtx.writeCb,
-    }) catch unreachable;
+    var collect = writerlib.ByteCollector.init(scratch_alloc);
+    defer collect.deinit();
+    var w = collect.writer();
 
     serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w) catch |e| {
         return mapSerializerError(err, e, &w);
     };
 
-    out.* = allocOwnedBytes(&backing, collect.list.items) catch {
+    out.* = allocOwnedBytes(&backing, collect.items()) catch {
         return setError(err, .err_oom, "out of memory");
     };
 
