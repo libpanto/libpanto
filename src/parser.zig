@@ -327,26 +327,14 @@ pub const Parser = struct {
                     // RFC 2045 Section 6.4 forbids base64/quoted-printable on message/rfc822.
                     try self.checkCompositeCte(part);
                     if (self.opts.recursive_message) {
-                        part.kind = .message;
-                        part.body = .empty;
-                        if (body_slice.len > 0) {
-                            const child = try self.attachParsedChild(part);
-                            try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
-                        }
-                        return;
+                        return self.parseMessageBody(part, body_base_offset, body_slice, depth);
                     }
                 } else if (std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "global")) {
                     // RFC 6532 Sections 3.5 & 3.7: message/global permits any CTE (including base64/quoted-printable).
                     // Only recurse into unencoded (identity CTE) message/global payloads; keep encoded ones as .leaf.
                     const cte = part.cte();
                     if (self.opts.recursive_message and cte != .cte_base64 and cte != .cte_quoted_printable) {
-                        part.kind = .message;
-                        part.body = .empty;
-                        if (body_slice.len > 0) {
-                            const child = try self.attachParsedChild(part);
-                            try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
-                        }
-                        return;
+                        return self.parseMessageBody(part, body_base_offset, body_slice, depth);
                     }
                 }
             }
@@ -355,18 +343,31 @@ pub const Parser = struct {
             if (parent.isMultipartDigest()) {
                 try self.checkCompositeCte(part);
                 if (self.opts.recursive_message) {
-                    part.kind = .message;
-                    part.body = .empty;
-                    if (body_slice.len > 0) {
-                        const child = try self.attachParsedChild(part);
-                        try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
-                    }
-                    return;
+                    return self.parseMessageBody(part, body_base_offset, body_slice, depth);
                 }
             }
         }
 
         part.body = if (body_slice.len == 0) .empty else .{ .raw = body_slice };
+    }
+
+    // Converts `part` into a composite `message/*` container (0..1 child) and parses any
+    // non-empty body as an attached child entity so the encapsulated RFC 5322/MIME message
+    // is represented as a traversable subtree (and counted against `max_parts`/`max_depth`)
+    // rather than an opaque raw leaf body.
+    fn parseMessageBody(
+        self: *Parser,
+        part: *doclib.Part,
+        body_base_offset: usize,
+        body_slice: []const u8,
+        depth: u32,
+    ) Error!void {
+        part.kind = .message;
+        part.body = .empty;
+        if (body_slice.len > 0) {
+            const child = try self.attachParsedChild(part);
+            try self.parseEntity(child, body_base_offset, body_slice, depth + 1);
+        }
     }
 
     fn parseMultipartBody(
