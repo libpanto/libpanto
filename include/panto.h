@@ -50,6 +50,13 @@ PANTO_API void panto_version_numbers(uint32_t *major, uint32_t *minor, uint32_t 
  *  Opaque Handles & Fixed-Width Enums                                       *
  * ========================================================================= */
 
+/**
+ * Opaque MIME document handle owning the entity tree and its backing arena.
+ * Internal allocations (parsed nodes, copied headers, and mutated bodies) are
+ * retained in the document arena until panto_doc_destroy(). Long-running
+ * services should create and destroy a panto_doc_t per message rather than
+ * mutating a single document in an unbounded loop.
+ */
 typedef struct panto_doc  panto_doc_t;
 typedef struct panto_part panto_part_t;
 

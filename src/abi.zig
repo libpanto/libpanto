@@ -433,7 +433,7 @@ export fn panto_doc_parse_diagnostic_at(
         .severity = diag.severity,
         .span = diag.span,
         .message = PantoSlice.fromSlice(diag.message),
-        .part = if (diag.part) |p| p.toOpaqueConst() else null,
+        .part = if (diag.part) |p| (if (p.destroyed) null else p.toOpaqueConst()) else null,
     };
     return .ok;
 }
@@ -464,64 +464,112 @@ export fn panto_doc_validate(
 
 export fn panto_part_kind(part: ?*const PantoPart) PantoPartKind {
     const raw = part orelse return .leaf;
-    return doclib.Part.fromOpaqueConst(raw).kind;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return .leaf;
+    }
+    return p.kind;
 }
 
 export fn panto_part_doc(part: ?*PantoPart) ?*PantoDoc {
     const raw = part orelse return null;
-    return doclib.Part.fromOpaque(raw).doc.toOpaque();
+    const p = doclib.Part.fromOpaque(raw);
+    if (p.destroyed) {
+        return null;
+    }
+    return p.doc.toOpaque();
 }
 
 export fn panto_part_doc_const(part: ?*const PantoPart) ?*const PantoDoc {
     const raw = part orelse return null;
-    return doclib.Part.fromOpaqueConst(raw).doc.toOpaqueConst();
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return null;
+    }
+    return p.doc.toOpaqueConst();
 }
 
 export fn panto_part_parent(part: ?*PantoPart) ?*PantoPart {
     const raw = part orelse return null;
-    const p = doclib.Part.fromOpaque(raw).parent orelse return null;
+    const self = doclib.Part.fromOpaque(raw);
+    if (self.destroyed) {
+        return null;
+    }
+    const p = self.parent orelse return null;
     return p.toOpaque();
 }
 
 export fn panto_part_parent_const(part: ?*const PantoPart) ?*const PantoPart {
     const raw = part orelse return null;
-    const p = doclib.Part.fromOpaqueConst(raw).parent orelse return null;
+    const self = doclib.Part.fromOpaqueConst(raw);
+    if (self.destroyed) {
+        return null;
+    }
+    const p = self.parent orelse return null;
     return p.toOpaqueConst();
 }
 
 export fn panto_part_is_detached(part: ?*const PantoPart) bool {
     const raw = part orelse return false;
-    return doclib.Part.fromOpaqueConst(raw).isDetached();
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return false;
+    }
+    return p.isDetached();
 }
 
 export fn panto_part_is_dirty(part: ?*const PantoPart) bool {
     const raw = part orelse return false;
-    return doclib.Part.fromOpaqueConst(raw).dirty;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return false;
+    }
+    return p.dirty;
 }
 
 export fn panto_part_raw_span(part: ?*const PantoPart) PantoSpan {
     const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
-    return doclib.Part.fromOpaqueConst(raw).raw_span;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return .{ .offset = 0, .len = 0, .valid = false };
+    }
+    return p.raw_span;
 }
 
 export fn panto_part_header_span(part: ?*const PantoPart) PantoSpan {
     const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
-    return doclib.Part.fromOpaqueConst(raw).header_span;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return .{ .offset = 0, .len = 0, .valid = false };
+    }
+    return p.header_span;
 }
 
 export fn panto_part_body_span(part: ?*const PantoPart) PantoSpan {
     const raw = part orelse return .{ .offset = 0, .len = 0, .valid = false };
-    return doclib.Part.fromOpaqueConst(raw).body_span;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return .{ .offset = 0, .len = 0, .valid = false };
+    }
+    return p.body_span;
 }
 
 export fn panto_part_child_count(part: ?*const PantoPart) usize {
     const raw = part orelse return 0;
-    return doclib.Part.fromOpaqueConst(raw).children.items.len;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return 0;
+    }
+    return p.children.items.len;
 }
 
 export fn panto_part_child_at(part: ?*PantoPart, idx: usize) ?*PantoPart {
     const raw = part orelse return null;
-    const items = doclib.Part.fromOpaque(raw).children.items;
+    const p = doclib.Part.fromOpaque(raw);
+    if (p.destroyed) {
+        return null;
+    }
+    const items = p.children.items;
     if (idx >= items.len) {
         return null;
     }
@@ -655,7 +703,11 @@ export fn panto_part_move_child(
 
 export fn panto_part_header_count(part: ?*const PantoPart) usize {
     const raw = part orelse return 0;
-    return doclib.Part.fromOpaqueConst(raw).headers.items.len;
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return 0;
+    }
+    return p.headers.items.len;
 }
 
 export fn panto_part_header_at(part: ?*const PantoPart, idx: usize, out: ?*PantoHeader) PantoStatus {
@@ -665,7 +717,11 @@ export fn panto_part_header_at(part: ?*const PantoPart, idx: usize, out: ?*Panto
         return .err_abi_mismatch;
     }
 
-    const items = doclib.Part.fromOpaqueConst(p_raw).headers.items;
+    const p = doclib.Part.fromOpaqueConst(p_raw);
+    if (p.destroyed) {
+        return .err_invalid_state;
+    }
+    const items = p.headers.items;
     if (idx >= items.len) {
         return .err_out_of_range;
     }
@@ -692,7 +748,11 @@ export fn panto_part_header_find(
     const out = out_idx orelse return .err_invalid_arg;
     const name = name_ci.toSlice() orelse return .err_invalid_arg;
 
-    const found = doclib.Part.fromOpaqueConst(p_raw).findHeader(name, start_idx) orelse {
+    const p = doclib.Part.fromOpaqueConst(p_raw);
+    if (p.destroyed) {
+        return .err_invalid_state;
+    }
+    const found = p.findHeader(name, start_idx) orelse {
         return .err_not_found;
     };
     out.* = found;
@@ -839,7 +899,7 @@ export fn panto_part_header_remove_all(
 export fn panto_part_boundary(part: ?*const PantoPart) PantoSlice {
     const raw = part orelse return PantoSlice.empty;
     const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.kind != .multipart) {
+    if (p.destroyed or p.kind != .multipart) {
         return PantoSlice.empty;
     }
     return PantoSlice.fromSlice(p.boundary);
@@ -869,7 +929,7 @@ export fn panto_part_set_boundary(
 export fn panto_part_preamble(part: ?*const PantoPart) PantoSlice {
     const raw = part orelse return PantoSlice.empty;
     const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.kind != .multipart) {
+    if (p.destroyed or p.kind != .multipart) {
         return PantoSlice.empty;
     }
     return PantoSlice.fromSlice(p.preamble);
@@ -899,7 +959,7 @@ export fn panto_part_set_preamble(
 export fn panto_part_epilogue(part: ?*const PantoPart) PantoSlice {
     const raw = part orelse return PantoSlice.empty;
     const p = doclib.Part.fromOpaqueConst(raw);
-    if (p.kind != .multipart) {
+    if (p.destroyed or p.kind != .multipart) {
         return PantoSlice.empty;
     }
     return PantoSlice.fromSlice(p.epilogue);
@@ -932,17 +992,29 @@ export fn panto_part_set_epilogue(
 
 export fn panto_part_cte(part: ?*const PantoPart) PantoCTE {
     const raw = part orelse return .cte_7bit;
-    return doclib.Part.fromOpaqueConst(raw).cte();
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return .cte_7bit;
+    }
+    return p.cte();
 }
 
 export fn panto_part_cte_raw(part: ?*const PantoPart) PantoSlice {
     const raw = part orelse return PantoSlice.empty;
-    return PantoSlice.fromSlice(doclib.Part.fromOpaqueConst(raw).cteRaw());
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return PantoSlice.empty;
+    }
+    return PantoSlice.fromSlice(p.cteRaw());
 }
 
 export fn panto_part_body_raw(part: ?*const PantoPart) PantoSlice {
     const raw = part orelse return PantoSlice.empty;
-    return PantoSlice.fromSlice(doclib.Part.fromOpaqueConst(raw).bodyRaw());
+    const p = doclib.Part.fromOpaqueConst(raw);
+    if (p.destroyed) {
+        return PantoSlice.empty;
+    }
+    return PantoSlice.fromSlice(p.bodyRaw());
 }
 
 export fn panto_part_decode_body_to_writer(
@@ -2129,6 +2201,76 @@ test "VULN-06: C ABI memory-safety guards for PantoSlice, BackingAllocator, and 
     wire.len = 0;
     panto_bytes_free(null, wire);
     _ = orig_len;
+}
+
+test "VULN-07: destroyed part handles are rejected by read getters and parse diagnostics" {
+    const msg =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/mixed; boundary=\"b1\"\r\n" ++
+        "\r\n" ++
+        "--b1\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "Content-Type: text/html\r\n" ++
+        "Content-Transfer-Encoding: 7bit\r\n" ++
+        "\r\n" ++
+        "child body\r\n" ++
+        "--b1--";
+
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+    var opts: PantoParseOptions = undefined;
+    panto_parse_options_init(&opts);
+    opts.mode = .lenient;
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_parse_bytes(PantoSlice.fromSlice(msg), &opts, &doc, &err));
+    defer panto_doc_destroy(doc);
+
+    const root = panto_doc_root(doc).?;
+    const child = panto_part_child_at(root, 0).?;
+
+    // Before destruction, child has headers, body, and a parse diagnostic pointing to it.
+    try std.testing.expect(panto_part_header_count(child) > 0);
+    try std.testing.expect(panto_part_body_raw(child).len > 0);
+    try std.testing.expect(panto_doc_parse_diagnostic_count(doc) > 0);
+
+    var diag: PantoDiagnostic = undefined;
+    diag.struct_size = @sizeOf(PantoDiagnostic);
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_parse_diagnostic_at(doc, 0, &diag));
+    try std.testing.expectEqual(@as(?*const PantoPart, child), diag.part);
+
+    // Destroy child via remove_child.
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_remove_child(root, 0, &err));
+
+    // Diagnostic must no longer expose the destroyed part handle.
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_parse_diagnostic_at(doc, 0, &diag));
+    try std.testing.expect(diag.part == null);
+
+    // All read-only getters must reject the destroyed part handle cleanly.
+    try std.testing.expect(panto_part_doc(child) == null);
+    try std.testing.expect(panto_part_doc_const(child) == null);
+    try std.testing.expect(panto_part_parent(child) == null);
+    try std.testing.expect(panto_part_parent_const(child) == null);
+    try std.testing.expect(!panto_part_is_detached(child));
+    try std.testing.expect(!panto_part_is_dirty(child));
+    try std.testing.expect(!panto_part_raw_span(child).valid);
+    try std.testing.expect(!panto_part_header_span(child).valid);
+    try std.testing.expect(!panto_part_body_span(child).valid);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_child_count(child));
+    try std.testing.expect(panto_part_child_at(child, 0) == null);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_header_count(child));
+
+    var hdr: PantoHeader = undefined;
+    hdr.struct_size = @sizeOf(PantoHeader);
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_part_header_at(child, 0, &hdr));
+
+    var found_idx: usize = 0;
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_part_header_find(child, PantoSlice.fromSlice("Content-Type"), 0, &found_idx));
+    try std.testing.expectEqual(@as(usize, 0), panto_part_body_raw(child).len);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_cte_raw(child).len);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_boundary(child).len);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_preamble(child).len);
+    try std.testing.expectEqual(@as(usize, 0), panto_part_epilogue(child).len);
 }
 
 test {
