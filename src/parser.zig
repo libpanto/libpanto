@@ -284,11 +284,17 @@ pub const Parser = struct {
             if (headerlib.Header.parseMediaType(ct_header.value)) |mt| {
                 if (std.ascii.eqlIgnoreCase(mt.typ, "multipart")) {
                     const param_opt = headerlib.Header.findParam(ct_header.value, "boundary");
+                    const resolved_b: []const u8 = if (param_opt) |param| blk: {
+                        if (param.quoted and param.has_escaped_chars) {
+                            break :blk try headerlib.Header.unescapeQuoted(self.doc.arena.allocator(), param.value);
+                        }
+                        break :blk param.value;
+                    } else "";
                     const missing_or_len = param_opt == null or
-                        param_opt.?.value.len == 0 or
-                        param_opt.?.value.len > 70;
+                        resolved_b.len == 0 or
+                        resolved_b.len > 70;
                     const bad_strict_syntax = param_opt != null and
-                        (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(param_opt.?.value));
+                        (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(resolved_b));
 
                     if (missing_or_len or (self.opts.mode == .strict and bad_strict_syntax)) {
                         if (self.opts.mode == .strict) {
@@ -313,7 +319,7 @@ pub const Parser = struct {
                         }
                         try self.checkCompositeCte(part);
                         part.kind = .multipart;
-                        part.boundary = param_opt.?.value;
+                        part.boundary = resolved_b;
                         part.body = .empty;
                         return self.parseMultipartBody(part, body_base_offset, body_slice, depth);
                     }
@@ -1132,4 +1138,49 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     const out = sink.buf[0..sink.len];
     try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"----=_Part_00000001\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"collide\"") == null);
+}
+
+test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
+    const serializerlib = @import("serializer.zig");
+    const writerlib = @import("writer.zig");
+
+    // Per RFC 5322 Section 3.2.1, "abc\:def" unescapes to "abc:def", so delimiter is "--abc:def".
+    const msg =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/mixed; boundary=\"abc\\:def\"\r\n" ++
+        "\r\n" ++
+        "--abc:def\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "attached payload\r\n" ++
+        "--abc:def--";
+
+    const doc = try parse(msg, .{ .mode = .strict }, true, null);
+    defer doc.destroy();
+
+    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
+    try std.testing.expectEqualStrings("abc:def", doc.root.boundary);
+    try std.testing.expectEqual(@as(usize, 1), doc.root.children.items.len);
+    try std.testing.expectEqualStrings("attached payload", doc.root.children.items[0].bodyRaw());
+
+    // Lossless round-trip preserves original bytes verbatim
+    const Sink = struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+
+        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
+            self.len += len;
+            return .ok;
+        }
+    };
+    var sink = Sink{};
+    var w = try writerlib.Writer.init(.{
+        .struct_size = @sizeOf(abi_types.PantoWriter),
+        .ctx = &sink,
+        .write = &Sink.writeCb,
+    });
+    try serializerlib.Serializer.writeDoc(doc, .{}, &w);
+    try std.testing.expectEqualStrings(msg, sink.buf[0..sink.len]);
 }

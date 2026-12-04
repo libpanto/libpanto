@@ -119,6 +119,7 @@ pub const Header = struct {
         value: []const u8,
         quoted: bool,
         unterminated_quote: bool,
+        has_escaped_chars: bool,
     };
 
     fn isWs(c: u8) bool {
@@ -295,12 +296,14 @@ pub const Header = struct {
             var val_end = i;
             var quoted = false;
             var unterminated_quote = false;
+            var has_escaped_chars = false;
             if (i < raw_value.len and raw_value[i] == '"') {
                 quoted = true;
                 i += 1;
                 val_start = i;
                 while (i < raw_value.len and raw_value[i] != '"') {
                     if (raw_value[i] == '\\' and i + 1 < raw_value.len) {
+                        has_escaped_chars = true;
                         i += 2;
                         continue;
                     }
@@ -328,10 +331,68 @@ pub const Header = struct {
                     .value = raw_value[val_start..val_end],
                     .quoted = quoted,
                     .unterminated_quote = unterminated_quote,
+                    .has_escaped_chars = has_escaped_chars,
                 };
             }
         }
         return null;
+    }
+
+    /// Unescape RFC 5322 Section 3.2.1 `quoted-pair` (`\X` -> `X`) inside a quoted parameter value.
+    /// Zero-allocation when no escape sequences are present.
+    pub fn unescapeQuoted(allocator: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]const u8 {
+        var escapes: usize = 0;
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '\\' and i + 1 < raw.len) {
+                escapes += 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        if (escapes == 0) {
+            return raw;
+        }
+
+        const buf = try allocator.alloc(u8, raw.len - escapes);
+        i = 0;
+        var out_idx: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '\\' and i + 1 < raw.len) {
+                buf[out_idx] = raw[i + 1];
+                out_idx += 1;
+                i += 2;
+                continue;
+            }
+            buf[out_idx] = raw[i];
+            out_idx += 1;
+            i += 1;
+        }
+        return buf;
+    }
+
+    /// Compare a raw quoted parameter value (after RFC 5322 `quoted-pair` unescaping)
+    /// against `plain` without allocating.
+    pub fn eqlUnescaped(raw_quoted: []const u8, plain: []const u8) bool {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < raw_quoted.len) {
+            const c = if (raw_quoted[i] == '\\' and i + 1 < raw_quoted.len) blk: {
+                const next = raw_quoted[i + 1];
+                i += 2;
+                break :blk next;
+            } else blk: {
+                const cur = raw_quoted[i];
+                i += 1;
+                break :blk cur;
+            };
+            if (j >= plain.len or plain[j] != c) {
+                return false;
+            }
+            j += 1;
+        }
+        return j == plain.len;
     }
 };
 

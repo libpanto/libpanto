@@ -339,11 +339,18 @@ pub const Serializer = struct {
         return false;
     }
 
+    fn paramMatchesBoundary(range: headerslib.Header.ParamMatch, boundary: []const u8) bool {
+        if (range.quoted and range.has_escaped_chars) {
+            return headerslib.Header.eqlUnescaped(range.value, boundary);
+        }
+        return std.mem.eql(u8, range.value, boundary);
+    }
+
     fn contentTypeHasExactBoundary(part: *const doclib.Part, boundary: []const u8) bool {
         const idx = part.findHeader("Content-Type", 0) orelse return false;
         const h = part.headers.items[idx];
         const range = headerslib.Header.findParam(h.raw_value, "boundary") orelse return false;
-        return std.mem.eql(u8, range.value, boundary);
+        return paramMatchesBoundary(range, boundary);
     }
 
     fn writeContentTypeWithBoundary(
@@ -355,7 +362,7 @@ pub const Serializer = struct {
     ) Error!void {
         const existing = headerslib.Header.findParam(h.raw_value, "boundary");
         if (existing) |range| {
-            if (std.mem.eql(u8, range.value, boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
+            if (paramMatchesBoundary(range, boundary) and !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid) {
                 return w.writeAll(source[h.span.offset..][0..h.span.len]);
             }
             try w.writeAll(h.name);
