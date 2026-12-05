@@ -110,4 +110,190 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_abi_layout_tests.step);
     test_step.dependOn(&run_c_smoke.step);
+
+    addReleaseStep(b, version, options, version_header, pc_file);
+}
+
+const ReleaseTarget = struct {
+    name: []const u8,
+    triple: []const u8,
+    static_name: []const u8,
+    shared_name: []const u8,
+    implib_name: ?[]const u8 = null,
+    is_windows: bool = false,
+};
+
+const release_targets = [_]ReleaseTarget{
+    .{
+        .name = "linux-x86_64-gnu",
+        .triple = "x86_64-linux-gnu",
+        .static_name = "libpanto.a",
+        .shared_name = "libpanto.so",
+    },
+    .{
+        .name = "linux-x86_64-musl",
+        .triple = "x86_64-linux-musl",
+        .static_name = "libpanto.a",
+        .shared_name = "libpanto.so",
+    },
+    .{
+        .name = "linux-aarch64-gnu",
+        .triple = "aarch64-linux-gnu",
+        .static_name = "libpanto.a",
+        .shared_name = "libpanto.so",
+    },
+    .{
+        .name = "linux-aarch64-musl",
+        .triple = "aarch64-linux-musl",
+        .static_name = "libpanto.a",
+        .shared_name = "libpanto.so",
+    },
+    .{
+        .name = "macos-aarch64",
+        .triple = "aarch64-macos",
+        .static_name = "libpanto.a",
+        .shared_name = "libpanto.dylib",
+    },
+    .{
+        .name = "macos-x86_64",
+        .triple = "x86_64-macos",
+        .static_name = "libpanto.a",
+        .shared_name = "libpanto.dylib",
+    },
+    .{
+        .name = "windows-x86_64",
+        .triple = "x86_64-windows-gnu",
+        .static_name = "libpanto.a",
+        .shared_name = "panto.dll",
+        .implib_name = "libpanto.dll.a",
+        .is_windows = true,
+    },
+};
+
+fn addReleaseStep(
+    b: *std.Build,
+    version: std.SemanticVersion,
+    options: *std.Build.Step.Options,
+    version_header: std.Build.LazyPath,
+    pc_file: std.Build.LazyPath,
+) void {
+    const release_target = b.option(
+        []const u8,
+        "release-target",
+        "Build release archive for one target (e.g. macos-aarch64, linux-x86_64-gnu); omit for all targets",
+    );
+    const release_step = b.step(
+        "release",
+        "Build ReleaseFast archives in zig-out/release/ (all targets, or -Drelease-target=<name>)",
+    );
+
+    var matched: usize = 0;
+    for (release_targets) |rt| {
+        if (release_target) |wanted| {
+            if (!std.mem.eql(u8, rt.name, wanted) and !std.mem.eql(u8, rt.triple, wanted)) {
+                continue;
+            }
+        }
+        matched += 1;
+
+        const query = std.Target.Query.parse(.{ .arch_os_abi = rt.triple }) catch unreachable;
+        const resolved = b.resolveTargetQuery(query);
+
+        const static_mod = b.createModule(.{
+            .root_source_file = b.path("src/abi.zig"),
+            .target = resolved,
+            .optimize = .ReleaseFast,
+        });
+        static_mod.addOptions("build_options", options);
+        const static_lib = b.addLibrary(.{
+            .name = "panto",
+            .linkage = .static,
+            .version = version,
+            .root_module = static_mod,
+        });
+
+        const shared_mod = b.createModule(.{
+            .root_source_file = b.path("src/abi.zig"),
+            .target = resolved,
+            .optimize = .ReleaseFast,
+        });
+        shared_mod.addOptions("build_options", options);
+        const shared_lib = b.addLibrary(.{
+            .name = "panto",
+            .linkage = .dynamic,
+            .version = version,
+            .root_module = shared_mod,
+        });
+
+        const root_dir = b.fmt("libpanto-{s}-{s}", .{ zon.version, rt.name });
+        const stage = b.addWriteFiles();
+        _ = stage.addCopyFile(b.path("LICENSE"), b.fmt("{s}/LICENSE", .{root_dir}));
+        _ = stage.addCopyFile(b.path("README.md"), b.fmt("{s}/README.md", .{root_dir}));
+        _ = stage.addCopyFile(b.path("include/panto.h"), b.fmt("{s}/include/panto.h", .{root_dir}));
+        _ = stage.addCopyFile(version_header, b.fmt("{s}/include/panto_version.h", .{root_dir}));
+        _ = stage.addCopyFile(pc_file, b.fmt("{s}/lib/pkgconfig/libpanto.pc", .{root_dir}));
+        _ = stage.addCopyFile(static_lib.getEmittedBin(), b.fmt("{s}/lib/{s}", .{ root_dir, rt.static_name }));
+        if (rt.is_windows) {
+            _ = stage.addCopyFile(shared_lib.getEmittedBin(), b.fmt("{s}/bin/{s}", .{ root_dir, rt.shared_name }));
+            if (rt.implib_name) |implib| {
+                _ = stage.addCopyFile(shared_lib.getEmittedImplib(), b.fmt("{s}/lib/{s}", .{ root_dir, implib }));
+            }
+        } else {
+            _ = stage.addCopyFile(shared_lib.getEmittedBin(), b.fmt("{s}/lib/{s}", .{ root_dir, rt.shared_name }));
+        }
+
+        const archive_name = b.fmt("{s}.{s}", .{ root_dir, if (rt.is_windows) "zip" else "tar.gz" });
+        const archive = if (rt.is_windows) blk: {
+            const zip_cmd = b.addSystemCommand(&.{ "zip", "-qr" });
+            const out = zip_cmd.addOutputFileArg(archive_name);
+            zip_cmd.setCwd(stage.getDirectory());
+            zip_cmd.addArg(root_dir);
+            break :blk out;
+        } else blk: {
+            const tar_cmd = b.addSystemCommand(&.{ "tar", "-czf" });
+            const out = tar_cmd.addOutputFileArg(archive_name);
+            tar_cmd.addArg("-C");
+            tar_cmd.addDirectoryArg(stage.getDirectory());
+            tar_cmd.addArg(root_dir);
+            break :blk out;
+        };
+
+        const install_archive = b.addInstallFileWithDir(archive, .{ .custom = "release" }, archive_name);
+        release_step.dependOn(&install_archive.step);
+    }
+
+    const include_src = if (release_target) |wanted|
+        std.mem.eql(u8, wanted, "src") or std.mem.eql(u8, wanted, "source")
+    else
+        true;
+    if (include_src) {
+        matched += 1;
+        const src_root = b.fmt("libpanto-{s}-src", .{zon.version});
+        const src_stage = b.addWriteFiles();
+        _ = src_stage.addCopyFile(b.path("build.zig"), b.fmt("{s}/build.zig", .{src_root}));
+        _ = src_stage.addCopyFile(b.path("build.zig.zon"), b.fmt("{s}/build.zig.zon", .{src_root}));
+        _ = src_stage.addCopyFile(b.path("LICENSE"), b.fmt("{s}/LICENSE", .{src_root}));
+        _ = src_stage.addCopyFile(b.path("README.md"), b.fmt("{s}/README.md", .{src_root}));
+        _ = src_stage.addCopyDirectory(b.path("include"), b.fmt("{s}/include", .{src_root}), .{});
+        _ = src_stage.addCopyDirectory(b.path("src"), b.fmt("{s}/src", .{src_root}), .{});
+        _ = src_stage.addCopyDirectory(b.path("test"), b.fmt("{s}/test", .{src_root}), .{});
+        _ = src_stage.addCopyDirectory(b.path("examples"), b.fmt("{s}/examples", .{src_root}), .{});
+
+        const src_archive_name = b.fmt("{s}.tar.gz", .{src_root});
+        const src_tar = b.addSystemCommand(&.{ "tar", "-czf" });
+        const src_archive = src_tar.addOutputFileArg(src_archive_name);
+        src_tar.addArg("-C");
+        src_tar.addDirectoryArg(src_stage.getDirectory());
+        src_tar.addArg(src_root);
+
+        const install_src = b.addInstallFileWithDir(src_archive, .{ .custom = "release" }, src_archive_name);
+        release_step.dependOn(&install_src.step);
+    }
+
+    if (release_target) |wanted| {
+        if (matched == 0) {
+            const fail = b.addFail(b.fmt("Unknown -Drelease-target '{s}'. Valid targets: src, linux-x86_64-gnu, linux-x86_64-musl, linux-aarch64-gnu, linux-aarch64-musl, macos-aarch64, macos-x86_64, windows-x86_64", .{wanted}));
+            release_step.dependOn(&fail.step);
+        }
+    }
 }
