@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        os: [ ubuntu-latest, macos-latest, windows-latest ]
 
     steps:
       - name: Checkout
@@ -30,7 +30,8 @@ jobs:
       - name: Run Zig unit tests, ABI layout checks, and C99 smoke test
         run: zig build test --summary all
 
-      - name: Build static library (ReleaseFast) and verify C99 example
+      - name: Build static library (ReleaseFast) and verify C99 example (Unix)
+        if: runner.os != 'Windows'
         run: |
           zig build -Doptimize=ReleaseFast -Dlinkage=static
           cc -std=c99 -Wall -Wextra -Werror -pedantic \
@@ -38,7 +39,8 @@ jobs:
             zig-out/lib/libpanto.a -o /tmp/compose_static
           /tmp/compose_static > /dev/null
 
-      - name: Build shared library (ReleaseFast) and verify pkg-config linking
+      - name: Build shared library (ReleaseFast) and verify pkg-config linking (Unix)
+        if: runner.os != 'Windows'
         run: |
           zig build -Doptimize=ReleaseFast -Dlinkage=dynamic
           cc -std=c99 -Wall -Wextra -Werror -pedantic \
@@ -46,3 +48,17 @@ jobs:
             $(PKG_CONFIG_PATH=zig-out/lib/pkgconfig pkg-config --cflags --libs libpanto) \
             -Wl,-rpath,"$(pwd)/zig-out/lib" -o /tmp/compose_shared
           /tmp/compose_shared > /dev/null
+
+      - name: Build static library (ReleaseFast) and verify C99 example (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          zig build -Doptimize=ReleaseFast -Dlinkage=static
+          zig cc -std=c99 -Wall -Wextra -Werror -pedantic `
+            -Izig-out/include examples/compose_with_attachments.c `
+            zig-out/lib/panto.lib -o compose_static.exe
+          ./compose_static.exe | Out-Null
+
+      - name: Verify cross-compiled release archives
+        if: runner.os == 'Linux'
+        run: zig build release
