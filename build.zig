@@ -100,7 +100,10 @@ pub fn build(b: *std.Build) void {
     });
     c_smoke.root_module.addCSourceFile(.{
         .file = b.path("test/c_smoke.c"),
-        .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic" },
+        .flags = if (linkage == .static)
+            &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DPANTO_STATIC" }
+        else
+            &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic" },
     });
     c_smoke.root_module.addIncludePath(b.path("include"));
     c_smoke.root_module.addIncludePath(wf.getDirectory());
