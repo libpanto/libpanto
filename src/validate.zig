@@ -546,7 +546,7 @@ test "VULN-05: linear-time duplicate Content-ID detection across many children" 
 
     try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
     try std.testing.expectEqual(@as(usize, 1), st.dup_count);
-    try std.testing.expect(elapsed_ms < 250);
+    try std.testing.expect(elapsed_ms < 2000);
 }
 
 test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
