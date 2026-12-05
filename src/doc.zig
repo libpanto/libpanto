@@ -947,26 +947,6 @@ test "Part multipart framing metadata: boundary, preamble, epilogue" {
 }
 
 test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBodyToWriter" {
-    const MockSink = struct {
-        buf: [256]u8 = @splat(0),
-        len: usize = 0,
-
-        fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            @memcpy(self.buf[self.len..][0..len], data.?[0..len]);
-            self.len += len;
-            return .ok;
-        }
-
-        fn pantoWriter(self: *@This()) abi_types.PantoWriter {
-            return .{
-                .struct_size = @sizeOf(abi_types.PantoWriter),
-                .ctx = self,
-                .write = &writeCb,
-            };
-        }
-    };
-
     const doc = try Document.create(null, .multipart);
     defer doc.destroy();
 
@@ -985,20 +965,22 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectEqualStrings("base64", leaf.cteRaw());
     try std.testing.expectEqualStrings("", leaf.bodyRaw()); // decoded body is not raw-resident
 
-    var sink1 = MockSink{};
-    var w1 = try writerlib.Writer.init(sink1.pantoWriter());
+    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink1.deinit();
+    var w1 = sink1.writer();
     try leaf.decodeBodyToWriter(&w1);
-    try std.testing.expectEqualSlices(u8, bin_payload, sink1.buf[0..sink1.len]);
+    try std.testing.expectEqualSlices(u8, bin_payload, sink1.items());
 
     // setBodyRaw stores pre-encoded base64 and decodeBodyToWriter decodes it
     try leaf.setBodyRaw("Zm9v\r\nYmFy", .cte_base64);
     try std.testing.expectEqualStrings("Zm9v\r\nYmFy", leaf.bodyRaw());
     try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, leaf.cte());
 
-    var sink2 = MockSink{};
-    var w2 = try writerlib.Writer.init(sink2.pantoWriter());
+    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink2.deinit();
+    var w2 = sink2.writer();
     try leaf.decodeBodyToWriter(&w2);
-    try std.testing.expectEqualStrings("foobar", sink2.buf[0..sink2.len]);
+    try std.testing.expectEqualStrings("foobar", sink2.items());
 
     // Custom/unknown CTE preserves raw bytes and decodeBodyToWriter returns UnsupportedEncoding
     try leaf.setHeader("Content-Transfer-Encoding", "x-custom-cte");
@@ -1007,12 +989,11 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectEqualStrings("x-custom-cte", leaf.cteRaw());
     try std.testing.expectEqualStrings("custom-bytes", leaf.bodyRaw());
 
-    var sink3 = MockSink{};
-    var w3 = try writerlib.Writer.init(sink3.pantoWriter());
-    try std.testing.expectError(Error.UnsupportedEncoding, leaf.decodeBodyToWriter(&w3));
+    var nw = writerlib.Writer.nullWriter();
+    try std.testing.expectError(Error.UnsupportedEncoding, leaf.decodeBodyToWriter(&nw));
 
     // Non-leaf rejects body setters & decoder
     try std.testing.expectError(Error.InvalidState, doc.root.setBodyDecoded("x", .cte_7bit));
     try std.testing.expectError(Error.InvalidState, doc.root.setBodyRaw("x", .cte_7bit));
-    try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&w3));
+    try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&nw));
 }
