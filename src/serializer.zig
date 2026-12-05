@@ -216,42 +216,7 @@ pub const Serializer = struct {
             }
         }
 
-        // Write headers
-        if (canUseHeaderBlockFastPath(part, resolved_boundary, opts, is_root)) {
-            try w.writeAll(part.doc.source[part.header_span.offset..][0..part.header_span.len]);
-        } else {
-            var saw_content_type = false;
-            for (part.headers.items) |h| {
-                if (part.kind == .multipart and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
-                    if (!saw_content_type) {
-                        saw_content_type = true;
-                        try writeContentTypeWithBoundary(h, resolved_boundary, opts, part.doc.source, w);
-                    }
-                    // Drop duplicate Content-Type headers on dirty/canonicalized multipart writes so
-                    // a stale colliding boundary is never emitted on a second Content-Type line.
-                    continue;
-                } else if (canUseSingleHeaderFastPath(h, opts)) {
-                    try w.writeAll(part.doc.source[h.span.offset..][0..h.span.len]);
-                } else {
-                    try w.writeAll(h.name);
-                    try w.writeAll(": ");
-                    try w.writeAll(h.raw_value);
-                    try w.writeAll(opts.eol());
-                }
-            }
-
-            if (part.kind == .multipart and !saw_content_type) {
-                try w.writeAll("Content-Type: multipart/mixed; boundary=\"");
-                try w.writeAll(resolved_boundary);
-                try w.writeAll("\"");
-                try w.writeAll(opts.eol());
-            }
-
-            if (is_root and opts.ensure_mime_version and part.findHeader("MIME-Version", 0) == null) {
-                try w.writeAll("MIME-Version: 1.0");
-                try w.writeAll(opts.eol());
-            }
-        }
+        try writeHeaders(part, resolved_boundary, opts, is_root, w);
 
         // Separate headers from the body
         try w.writeAll(opts.eol());
@@ -306,6 +271,50 @@ pub const Serializer = struct {
                 }
             },
             _ => return Error.InvalidState,
+        }
+    }
+
+    fn writeHeaders(
+        part: *const doclib.Part,
+        resolved_boundary: []const u8,
+        opts: Options,
+        is_root: bool,
+        w: *writerlib.Writer,
+    ) Error!void {
+        if (canUseHeaderBlockFastPath(part, resolved_boundary, opts, is_root)) {
+            return w.writeAll(part.doc.source[part.header_span.offset..][0..part.header_span.len]);
+        }
+
+        var saw_content_type = false;
+        for (part.headers.items) |h| {
+            if (part.kind == .multipart and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
+                if (!saw_content_type) {
+                    saw_content_type = true;
+                    try writeContentTypeWithBoundary(h, resolved_boundary, opts, part.doc.source, w);
+                }
+                // Drop duplicate Content-Type headers on dirty/canonicalized multipart writes so
+                // a stale colliding boundary is never emitted on a second Content-Type line.
+                continue;
+            } else if (canUseSingleHeaderFastPath(h, opts)) {
+                try w.writeAll(part.doc.source[h.span.offset..][0..h.span.len]);
+            } else {
+                try w.writeAll(h.name);
+                try w.writeAll(": ");
+                try w.writeAll(h.raw_value);
+                try w.writeAll(opts.eol());
+            }
+        }
+
+        if (part.kind == .multipart and !saw_content_type) {
+            try w.writeAll("Content-Type: multipart/mixed; boundary=\"");
+            try w.writeAll(resolved_boundary);
+            try w.writeAll("\"");
+            try w.writeAll(opts.eol());
+        }
+
+        if (is_root and opts.ensure_mime_version and part.findHeader("MIME-Version", 0) == null) {
+            try w.writeAll("MIME-Version: 1.0");
+            try w.writeAll(opts.eol());
         }
     }
 
