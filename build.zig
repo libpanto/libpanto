@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/abi.zig"),
         .target = target,
         .optimize = optimize,
+        .pic = true,
     });
     mod.addOptions("build_options", options);
 
@@ -203,6 +204,7 @@ fn addReleaseStep(
             .root_source_file = b.path("src/abi.zig"),
             .target = resolved,
             .optimize = .ReleaseFast,
+            .pic = true,
         });
         static_mod.addOptions("build_options", options);
         const static_lib = b.addLibrary(.{
