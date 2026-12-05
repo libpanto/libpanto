@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run Zig unit tests, ABI layout checks, and C99 smoke test
+        run: zig build test --summary all
+
+      - name: Build static library (ReleaseFast) and verify C99 example
+        run: |
+          zig build -Doptimize=ReleaseFast -Dlinkage=static
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            -Izig-out/include examples/compose_with_attachments.c \
+            zig-out/lib/libpanto.a -o /tmp/compose_static
+          /tmp/compose_static > /dev/null
+
+      - name: Build shared library (ReleaseFast) and verify pkg-config linking
+        run: |
+          zig build -Doptimize=ReleaseFast -Dlinkage=dynamic
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            examples/compose_with_attachments.c \
+            $(PKG_CONFIG_PATH=zig-out/lib/pkgconfig pkg-config --cflags --libs libpanto) \
+            -Wl,-rpath,"$(pwd)/zig-out/lib" -o /tmp/compose_shared
+          /tmp/compose_shared > /dev/null
