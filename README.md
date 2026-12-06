@@ -9,7 +9,7 @@ Designed for email clients, gateways, archivists, and mail tooling that need to 
 - **Lossless Concrete Syntax Tree (CST)**: Preserves header ordering, original field-name casing, spacing, folding, multipart preambles/epilogues, and raw byte spans. Untouched subtrees serialize back byte-for-byte identically.
 - **Flat C99 ABI**: Single header (`panto.h`), static (`libpanto.a`) and shared (`libpanto.so` / `libpanto.dylib` / `libpanto.dll`) builds, plus a relocatable `pkg-config` file (`libpanto.pc`). Easy to bind from C, C++, Go, Rust, Python, or Zig.
 - **Zero-Copy & Streaming Friendly**: Parse borrowed buffers with zero body copies (`panto_parse_bytes_borrowed`), or copy into a self-contained document (`panto_parse_bytes`). Supports custom allocators (`panto_allocator_t`) and streaming write callbacks (`panto_writer_t`).
-- **RFC Coverage**: RFC 2045 (MIME Part 1), RFC 2046 (MIME Part 2, including `multipart/digest` and recursive `message/rfc822`), RFC 2387 (`multipart/related`), RFC 5322 (Internet Message Format), and RFC 6532 (UTF-8 headers and `message/global`).
+- **RFC Coverage**: RFC 2045 (MIME Part 1), RFC 2046 (MIME Part 2, including `multipart/digest` and recursive `message/rfc822`), RFC 2231 (extended & continued parameters), RFC 2387 (`multipart/related`), RFC 5322 (Internet Message Format), and RFC 6532 (UTF-8 headers and `message/global`).
 - **Hardened for Untrusted Input**: Configurable parse limits (`max_depth`, `max_parts`, `max_header_bytes`, `max_total_bytes`, etc.), lenient recovery with structured diagnostics alongside strict RFC mode (`PANTO_PARSE_STRICT`), and protections against MIME smuggling, header injection, and algorithmic DoS.
 - **Built-in CTE Codecs**: Streaming `base64`, `quoted-printable`, `7bit`, `8bit`, `binary`, and `PANTO_CTE_AUTO` encoding selection.
 
@@ -107,6 +107,12 @@ Or via `pkg-config` (dynamic library):
 cc -std=c99 examples/compose_with_attachments.c $(PKG_CONFIG_PATH=zig-out/lib/pkgconfig pkg-config --cflags --libs libpanto) -Wl,-rpath,zig-out/lib -o compose_example
 ./compose_example
 ```
+
+## Testing & Correctness
+
+Unit tests, C ABI layout verification, and the C99 smoke test live in this repository (`zig build test`).
+
+For corpus-scale invariant testing and differential testing through the public C99 ABI (Go `net/mail` + Python `email` triangulation, etc), see the companion repository: [**libpanto-correctness**](https://github.com/libpanto/libpanto-correctness).
 
 ## Why "panto"?
 
