@@ -1,3 +1,9 @@
+//! RFC 5322 / RFC 2045 / RFC 6532 header representation, validation, unfolding,
+//! and structured parameter scanning.
+//! `Header` slices are non-owning views into either the original parsed buffer
+//! or the document arena; `unfold()` and `unescapeQuoted()` return the input
+//! slice unchanged when no transformation is needed.
+
 const std = @import("std");
 const abi_types = @import("abi_types.zig");
 
@@ -5,6 +11,12 @@ pub const Error = error{
     InvalidHeader,
 };
 
+/// A single MIME/RFC 5322 header field.
+/// Stores both `raw_value` (preserving original wire folding for lossless
+/// serialization) and `value` (unfolded for inspection and structured parsing).
+/// Defaults (`is_dirty = true`, `span.valid = false`) assume a newly created or
+/// mutated header with no original wire bytes; the parser clears `is_dirty` and
+/// sets `span` for untouched parsed headers.
 pub const Header = struct {
     name: []const u8,
     raw_value: []const u8,
@@ -12,6 +24,8 @@ pub const Header = struct {
     span: abi_types.PantoSpan = .{ .offset = 0, .len = 0, .valid = false },
     is_dirty: bool = true,
 
+    /// Validates a header field name against RFC 5322 Section 3.6.8 `ftext`
+    /// (non-empty printable ASCII 33..126 excluding ':').
     pub fn validateName(name: []const u8) Error!void {
         if (name.len == 0) {
             return Error.InvalidHeader;
@@ -24,6 +38,10 @@ pub const Header = struct {
         }
     }
 
+    /// Validates a header field body (excluding the trailing CRLF terminator).
+    /// Blocks header injection by allowing `\r\n` only before `SP`/`HTAB`
+    /// folding, rejects ASCII control chars and DEL, and permits non-ASCII
+    /// bytes only when the slice is valid UTF-8 (RFC 6532 Section 3.1).
     pub fn validateValue(value: []const u8) Error!void {
         var i: usize = 0;
         var has_non_ascii = false;
@@ -58,7 +76,10 @@ pub const Header = struct {
         }
     }
 
-    // Unfold long header values by removing CRLF (or bare LF from lenient parsing) before SP/HTAB.
+    /// Unfolds header values by removing CRLF (or bare LF from lenient parsing)
+    /// before SP/HTAB, keeping the whitespace itself per RFC 5322 Section 2.2.3.
+    /// Zero-allocation fast path: returns `raw` itself (same pointer) when no
+    /// folding is present; otherwise allocates a new slice from `allocator`.
     pub fn unfold(allocator: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]const u8 {
         var strip_bytes: usize = 0;
         var i: usize = 0;
@@ -113,11 +134,19 @@ pub const Header = struct {
         sub: []const u8,
     };
 
+    /// Result of `findParam()` locating a `; name=value` parameter inside `raw_value`.
     pub const ParamMatch = struct {
+        /// Byte range of the full `name=value` (including quotes) in `raw_value`,
+        /// used by the serializer to rewrite `boundary=...` in place.
         start: usize,
         end: usize,
+        /// Slice inside surrounding quotes (if quoted). Still contains raw
+        /// `quoted-pair` escapes when `has_escaped_chars` is true; use
+        /// `unescapeQuoted()` or `eqlUnescaped()` to interpret it.
         value: []const u8,
         quoted: bool,
+        /// Reported as a flag rather than failing so callers (parser/validator)
+        /// can decide whether to error or warn.
         unterminated_quote: bool,
         has_escaped_chars: bool,
     };
@@ -126,6 +155,10 @@ pub const Header = struct {
         return c == ' ' or c == '\t' or c == '\r' or c == '\n';
     }
 
+    // Less strict than RFC 2045 `tspecials`: intentionally allows `/`, `:`, `?`,
+    // and `@` in unquoted values (common in real-world mail like `type=text/html`
+    // or `boundary=foo/bar:1`), while stopping on whitespace and structural/quoting
+    // delimiters.
     fn isUnquotedParamStop(c: u8) bool {
         return isWs(c) or switch (c) {
             ';', '(', ')', '"', '<', '>', ',', '\\', '[', ']', '=' => true,
@@ -144,7 +177,7 @@ pub const Header = struct {
         return c >= 33 and c <= 126 and !isTSpecial(c);
     }
 
-    /// Skip whitespace and RFC 5322 §3.2.2 nested `(...)` comments (CFWS).
+    // Skip whitespace and RFC 5322 Section 3.2.2 nested `(...)` comments (CFWS).
     fn skipCfws(s: []const u8, start: usize) usize {
         var i = start;
         while (i < s.len) {
@@ -175,7 +208,8 @@ pub const Header = struct {
     }
 
     /// Extract a single RFC 2045 token surrounded only by CFWS/comments (e.g. CTE mechanism).
-    /// Returns null if the value has trailing non-comment garbage (e.g. "base64 extra").
+    /// Returns `""` for empty/comment-only input, and `null` for invalid syntax or
+    /// trailing non-comment tokens (e.g. `"base64 extra"`).
     pub fn singleToken(value: []const u8) ?[]const u8 {
         const start = skipCfws(value, 0);
         if (start >= value.len) {
