@@ -197,14 +197,14 @@ pub const Serializer = struct {
             if (part.kind == .multipart and std.ascii.eqlIgnoreCase(h.name, "Content-Type")) {
                 if (!saw_content_type) {
                     saw_content_type = true;
-                    const existing = headerslib.Header.findParam(h.raw_value, "boundary");
-                    if (existing) |range| {
-                        if (paramMatchesBoundary(range, resolved_boundary) and canUseSingleHeaderFastPath(h, opts)) {
+                    const existing = findBoundaryParam(h.raw_value);
+                    if (existing) |match| {
+                        if (boundaryMatchEquals(match, resolved_boundary) and canUseSingleHeaderFastPath(h, opts)) {
                             continue;
                         }
                         headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
-                        headerslib.Header.validateValue(h.raw_value[0..range.start]) catch return Error.InvalidSyntax;
-                        headerslib.Header.validateValue(h.raw_value[range.end..]) catch return Error.InvalidSyntax;
+                        headerslib.Header.validateValue(h.raw_value[0..match.range.start]) catch return Error.InvalidSyntax;
+                        headerslib.Header.validateValue(h.raw_value[match.range.end..]) catch return Error.InvalidSyntax;
                     } else {
                         headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
                         const trimmed = std.mem.trimEnd(u8, h.raw_value, " \t\r\n");
@@ -429,18 +429,36 @@ pub const Serializer = struct {
         return false;
     }
 
-    fn paramMatchesBoundary(range: headerslib.Header.ParamMatch, boundary: []const u8) bool {
-        if (range.quoted and range.has_escaped_chars) {
-            return headerslib.Header.eqlUnescaped(range.value, boundary);
+    const BoundaryParamMatch = struct {
+        range: headerslib.Header.ParamMatch,
+        is_rfc2231_ext: bool,
+    };
+
+    fn findBoundaryParam(raw_value: []const u8) ?BoundaryParamMatch {
+        if (headerslib.Header.findParam(raw_value, "boundary")) |range| {
+            return .{ .range = range, .is_rfc2231_ext = false };
         }
-        return std.mem.eql(u8, range.value, boundary);
+        if (headerslib.Header.findParam(raw_value, "boundary*")) |range| {
+            return .{ .range = range, .is_rfc2231_ext = true };
+        }
+        return null;
+    }
+
+    fn boundaryMatchEquals(match: BoundaryParamMatch, boundary: []const u8) bool {
+        if (match.is_rfc2231_ext) {
+            return headerslib.Header.eqlRfc2231Extended(match.range, boundary);
+        }
+        if (match.range.quoted and match.range.has_escaped_chars) {
+            return headerslib.Header.eqlUnescaped(match.range.value, boundary);
+        }
+        return std.mem.eql(u8, match.range.value, boundary);
     }
 
     fn contentTypeHasExactBoundary(part: *const doclib.Part, boundary: []const u8) bool {
         const idx = part.findHeader("Content-Type", 0) orelse return false;
         const h = part.headers.items[idx];
-        const range = headerslib.Header.findParam(h.raw_value, "boundary") orelse return false;
-        return paramMatchesBoundary(range, boundary);
+        const match = findBoundaryParam(h.raw_value) orelse return false;
+        return boundaryMatchEquals(match, boundary);
     }
 
     fn writeContentTypeWithBoundary(
@@ -450,18 +468,18 @@ pub const Serializer = struct {
         source: []const u8,
         w: *writerlib.Writer,
     ) Error!void {
-        const existing = headerslib.Header.findParam(h.raw_value, "boundary");
-        if (existing) |range| {
-            if (paramMatchesBoundary(range, boundary) and canUseSingleHeaderFastPath(h, opts)) {
+        const existing = findBoundaryParam(h.raw_value);
+        if (existing) |match| {
+            if (boundaryMatchEquals(match, boundary) and canUseSingleHeaderFastPath(h, opts)) {
                 return w.writeAll(source[h.span.offset..][0..h.span.len]);
             }
             try w.writeAll(h.name);
             try w.writeAll(": ");
-            try w.writeAll(h.raw_value[0..range.start]);
+            try w.writeAll(h.raw_value[0..match.range.start]);
             try w.writeAll("boundary=\"");
             try w.writeAll(boundary);
             try w.writeAll("\"");
-            try w.writeAll(h.raw_value[range.end..]);
+            try w.writeAll(h.raw_value[match.range.end..]);
             try w.writeAll(opts.eol());
             return;
         }

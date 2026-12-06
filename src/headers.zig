@@ -435,6 +435,182 @@ pub const Header = struct {
         }
         return j == plain.len;
     }
+
+    pub const Rfc2231Param = struct {
+        value: []const u8,
+        unterminated_quote: bool,
+    };
+
+    fn hexDigit(c: u8) ?u8 {
+        if (c >= '0' and c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'A' and c <= 'F') {
+            return c - 'A' + 10;
+        }
+        if (c >= 'a' and c <= 'f') {
+            return c - 'a' + 10;
+        }
+        return null;
+    }
+
+    // Strips RFC 2231 Section 4 `[charset] "'" [language] "'"` prefix (both
+    // single quotes are required) and returns the remaining encoded value slice.
+    fn stripRfc2231Prefix(raw: []const u8) ?[]const u8 {
+        const q1 = std.mem.indexOfScalar(u8, raw, '\'') orelse return null;
+        const rest = raw[q1 + 1 ..];
+        const q2 = std.mem.indexOfScalar(u8, rest, '\'') orelse return null;
+        return rest[q2 + 1 ..];
+    }
+
+    // Appends percent-decoded bytes of `src` to `out`. Returns false on invalid `%XX`.
+    fn appendPercentDecoded(allocator: std.mem.Allocator, out: *std.ArrayList(u8), src: []const u8) std.mem.Allocator.Error!bool {
+        var i: usize = 0;
+        while (i < src.len) {
+            if (src[i] == '%') {
+                if (i + 2 >= src.len) {
+                    return false;
+                }
+                const hi = hexDigit(src[i + 1]) orelse return false;
+                const lo = hexDigit(src[i + 2]) orelse return false;
+                try out.append(allocator, (hi << 4) | lo);
+                i += 3;
+            } else {
+                try out.append(allocator, src[i]);
+                i += 1;
+            }
+        }
+        return true;
+    }
+
+    /// Decodes an RFC 2231 extended parameter (`name*=charset'lang'value`,
+    /// Section 4) or continuation sequence (`name*0` / `name*0*`, `name*1`...,
+    /// Sections 3 & 4.1). Returns `null` if no matching RFC 2231 parameter exists
+    /// or if the extended syntax (missing `'` delimiters or invalid `%XX`) is malformed.
+    pub fn decodeRfc2231Param(
+        allocator: std.mem.Allocator,
+        raw_value: []const u8,
+        target_name: []const u8,
+    ) std.mem.Allocator.Error!?Rfc2231Param {
+        var key_buf: [128]u8 = undefined;
+        if (target_name.len + 8 > key_buf.len) {
+            return null;
+        }
+
+        // 1. Single extended parameter: `<name>*=<charset>'<lang>'<encoded>`
+        const ext_key = std.fmt.bufPrint(&key_buf, "{s}*", .{target_name}) catch return null;
+        if (findParam(raw_value, ext_key)) |param| {
+            const unescaped = if (param.quoted and param.has_escaped_chars)
+                try unescapeQuoted(allocator, param.value)
+            else
+                param.value;
+            const body = stripRfc2231Prefix(unescaped) orelse return null;
+            var out: std.ArrayList(u8) = .empty;
+            if (!(try appendPercentDecoded(allocator, &out, body))) {
+                return null;
+            }
+            return .{
+                .value = out.items,
+                .unterminated_quote = param.unterminated_quote,
+            };
+        }
+
+        // 2. Parameter continuations: `<name>*0` / `<name>*0*`, `<name>*1` / `<name>*1*`, ...
+        var out: std.ArrayList(u8) = .empty;
+        var unterminated = false;
+        var sec: usize = 0;
+        while (sec < 64) : (sec += 1) {
+            const sec_ext_key = std.fmt.bufPrint(&key_buf, "{s}*{d}*", .{ target_name, sec }) catch break;
+            if (findParam(raw_value, sec_ext_key)) |param| {
+                unterminated = unterminated or param.unterminated_quote;
+                const unescaped = if (param.quoted and param.has_escaped_chars)
+                    try unescapeQuoted(allocator, param.value)
+                else
+                    param.value;
+                const body = if (sec == 0)
+                    (stripRfc2231Prefix(unescaped) orelse return null)
+                else
+                    unescaped;
+                if (!(try appendPercentDecoded(allocator, &out, body))) {
+                    return null;
+                }
+                continue;
+            }
+
+            const sec_reg_key = std.fmt.bufPrint(&key_buf, "{s}*{d}", .{ target_name, sec }) catch break;
+            if (findParam(raw_value, sec_reg_key)) |param| {
+                unterminated = unterminated or param.unterminated_quote;
+                const unescaped = if (param.quoted and param.has_escaped_chars)
+                    try unescapeQuoted(allocator, param.value)
+                else
+                    param.value;
+                try out.appendSlice(allocator, unescaped);
+                continue;
+            }
+
+            break;
+        }
+
+        if (sec == 0) {
+            return null;
+        }
+        return .{
+            .value = out.items,
+            .unterminated_quote = unterminated,
+        };
+    }
+
+    /// Compares a single RFC 2231 `name*=charset'lang'value` match against `plain`
+    /// without allocating.
+    pub fn eqlRfc2231Extended(param: ParamMatch, plain: []const u8) bool {
+        if (param.quoted and param.has_escaped_chars) {
+            // Unescape into a small stack buffer (boundaries are <= 70 bytes).
+            var tmp: [256]u8 = undefined;
+            var len: usize = 0;
+            var i: usize = 0;
+            while (i < param.value.len) {
+                if (len >= tmp.len) {
+                    return false;
+                }
+                if (param.value[i] == '\\' and i + 1 < param.value.len) {
+                    tmp[len] = param.value[i + 1];
+                    i += 2;
+                } else {
+                    tmp[len] = param.value[i];
+                    i += 1;
+                }
+                len += 1;
+            }
+            return eqlRfc2231Body(tmp[0..len], plain);
+        }
+        return eqlRfc2231Body(param.value, plain);
+    }
+
+    fn eqlRfc2231Body(raw: []const u8, plain: []const u8) bool {
+        const body = stripRfc2231Prefix(raw) orelse return false;
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < body.len) {
+            var c: u8 = undefined;
+            if (body[i] == '%') {
+                if (i + 2 >= body.len) {
+                    return false;
+                }
+                const hi = hexDigit(body[i + 1]) orelse return false;
+                const lo = hexDigit(body[i + 2]) orelse return false;
+                c = (hi << 4) | lo;
+                i += 3;
+            } else {
+                c = body[i];
+                i += 1;
+            }
+            if (j >= plain.len or plain[j] != c) {
+                return false;
+            }
+            j += 1;
+        }
+        return j == plain.len;
+    }
 };
 
 test "Header.validateName enforces RFC 5322 ftext" {
@@ -549,4 +725,38 @@ test "fuzz Header structured scanners, validateValue, and unfold" {
             "\"unterminated\\",
         },
     });
+}
+
+test "Header.decodeRfc2231Param handles extended values and continuations (RFC 2231)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Single extended parameter (quoted and unquoted, with percent-encoding)
+    const p1 = (try Header.decodeRfc2231Param(
+        a,
+        "multipart/signed; boundary*=\"ansi-x3.4-1968''EeQfGwPcQSOJBaQU\"",
+        "boundary",
+    )).?;
+    try std.testing.expectEqualStrings("EeQfGwPcQSOJBaQU", p1.value);
+    try std.testing.expect(!p1.unterminated_quote);
+
+    const p2 = (try Header.decodeRfc2231Param(
+        a,
+        "multipart/mixed; boundary*=utf-8'en'part%20one%2Btwo",
+        "boundary",
+    )).?;
+    try std.testing.expectEqualStrings("part one+two", p2.value);
+
+    // Parameter continuations (Section 3 & 4.1: mixed encoded and unencoded sections)
+    const p3 = (try Header.decodeRfc2231Param(
+        a,
+        "multipart/mixed; boundary*0*=us-ascii''part%5F; boundary*1=\"middle-\"; boundary*2*=%30%31",
+        "boundary",
+    )).?;
+    try std.testing.expectEqualStrings("part_middle-01", p3.value);
+
+    // Malformed RFC 2231 (missing single quotes or bad %XX) returns null
+    try std.testing.expect((try Header.decodeRfc2231Param(a, "multipart/mixed; boundary*=no-quotes", "boundary")) == null);
+    try std.testing.expect((try Header.decodeRfc2231Param(a, "multipart/mixed; boundary*=utf-8''bad%ZZhex", "boundary")) == null);
 }

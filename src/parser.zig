@@ -345,19 +345,29 @@ pub const Parser = struct {
     }
 
     fn resolveMultipartBoundary(self: *Parser, part: *const doclib.Part, ct_header: headerlib.Header) Error!?[]const u8 {
-        const param_opt = headerlib.Header.findParam(ct_header.value, "boundary");
-        const resolved_b: []const u8 = if (param_opt) |param| blk: {
-            if (param.quoted and param.has_escaped_chars) {
-                break :blk try headerlib.Header.unescapeQuoted(self.doc.arena.allocator(), param.value);
-            }
-            break :blk param.value;
-        } else "";
+        var found = false;
+        var unterminated_quote = false;
+        var resolved_b: []const u8 = "";
+
+        if (headerlib.Header.findParam(ct_header.value, "boundary")) |param| {
+            found = true;
+            unterminated_quote = param.unterminated_quote;
+            resolved_b = if (param.quoted and param.has_escaped_chars)
+                try headerlib.Header.unescapeQuoted(self.doc.arena.allocator(), param.value)
+            else
+                param.value;
+        } else if (try headerlib.Header.decodeRfc2231Param(self.doc.arena.allocator(), ct_header.value, "boundary")) |ext| {
+            // RFC 2231 Sections 3 & 4: fallback to `boundary*=` or `boundary*0`.. continuations.
+            found = true;
+            unterminated_quote = ext.unterminated_quote;
+            resolved_b = ext.value;
+        }
 
         // Missing, empty, or >70-byte boundaries cannot be split reliably (fall back
         // to `.leaf` in lenient mode). Non-bchars syntax or unterminated quotes only
         // warn in lenient mode because real-world mailers occasionally emit them.
-        const missing_or_len = param_opt == null or resolved_b.len == 0 or resolved_b.len > 70;
-        const bad_strict_syntax = param_opt != null and (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(resolved_b));
+        const missing_or_len = !found or resolved_b.len == 0 or resolved_b.len > 70;
+        const bad_strict_syntax = found and (unterminated_quote or !doclib.Part.isValidBoundary(resolved_b));
 
         if (missing_or_len or (self.opts.mode == .strict and bad_strict_syntax)) {
             try self.warnOrFail(part, .malformed_header, ct_header.span.offset, ct_header.span, "multipart Content-Type missing valid boundary parameter");
@@ -1179,4 +1189,45 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
     var w3 = sink3.writer();
     try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_ctl, .{ .canonicalize = true }, &w3));
     try std.testing.expectEqual(@as(usize, 0), sink3.items().len);
+}
+
+test "Parser and Serializer handle RFC 2231 boundary*= parameter" {
+    const serializerlib = @import("serializer.zig");
+    const writerlib = @import("writer.zig");
+
+    const raw =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/signed; boundary*=\"ansi-x3.4-1968''EeQfGwPcQSOJBaQU\"\r\n" ++
+        "\r\n" ++
+        "--EeQfGwPcQSOJBaQU\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "signed text\r\n" ++
+        "--EeQfGwPcQSOJBaQU--\r\n";
+
+    const doc = try parse(raw, .{ .mode = .strict }, false, null);
+    defer doc.destroy();
+
+    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
+    try std.testing.expectEqualStrings("EeQfGwPcQSOJBaQU", doc.root.boundary);
+    try std.testing.expectEqual(@as(usize, 1), doc.root.children.items.len);
+    try std.testing.expectEqualStrings("signed text", doc.root.children.items[0].bodyRaw());
+
+    // Editing a child preserves the original boundary*= header via fast path
+    try doc.root.children.items[0].addHeader("X-Edit", "1");
+    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink1.deinit();
+    var w1 = sink1.writer();
+    try serializerlib.Serializer.writeDoc(doc, .{}, &w1);
+    try std.testing.expect(std.mem.indexOf(u8, sink1.items(), "boundary*=\"ansi-x3.4-1968''EeQfGwPcQSOJBaQU\"") != null);
+
+    // Changing boundary replaces boundary*= in place with boundary="new_b"
+    try doc.root.setBoundary("new_b");
+    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink2.deinit();
+    var w2 = sink2.writer();
+    try serializerlib.Serializer.writeDoc(doc, .{}, &w2);
+    try std.testing.expect(std.mem.indexOf(u8, sink2.items(), "boundary=\"new_b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink2.items(), "boundary*=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sink2.items(), "--new_b--") != null);
 }
