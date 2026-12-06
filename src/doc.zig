@@ -153,8 +153,8 @@ pub const Body = union(enum) {
 /// A node in the MIME tree (`.leaf`, `.multipart`, or `.message`).
 /// Dirty flags control serializer fast paths: `dirty` bubbles up to all
 /// ancestors via `markDirty()` so untouched subtrees can be copied verbatim
-/// from `raw_span`, while granular flags (`headers_dirty`, `boundary_dirty`,
-/// `body_dirty`) allow reusing untouched sections of a modified part.
+/// from `raw_span`, while granular flags (`headers_dirty`, `body_dirty`) allow
+/// reusing untouched sections of a modified part.
 /// Defaults (`dirty = true`, spans invalid) assume a newly created part; the
 /// parser clears `dirty` and populates spans for untouched parsed parts.
 pub const Part = struct {
@@ -177,7 +177,6 @@ pub const Part = struct {
     // (e.g. a blank line before the first `--boundary` or trailing CRLF after `--boundary--`).
     has_preamble_eol: bool = false,
     closing_eol: []const u8 = "",
-    boundary_dirty: bool = false,
 
     body: Body = .empty,
     body_dirty: bool = false,
@@ -461,7 +460,6 @@ pub const Part = struct {
             self.boundary = try self.doc.arena.allocator().dupe(u8, boundary);
         }
 
-        self.boundary_dirty = true;
         self.markDirty();
     }
 
@@ -477,7 +475,6 @@ pub const Part = struct {
             self.has_preamble_eol = false;
         }
 
-        self.boundary_dirty = true;
         self.markDirty();
     }
 
@@ -493,7 +490,6 @@ pub const Part = struct {
             self.closing_eol = "";
         }
 
-        self.boundary_dirty = true;
         self.markDirty();
     }
 
@@ -981,9 +977,10 @@ test "Part multipart framing metadata: boundary, preamble, epilogue" {
     try std.testing.expectError(Error.InvalidState, leaf.setEpilogue("epi"));
 
     // Valid RFC 2046 boundaries (including inner space and max 70 chars)
+    doc.root.dirty = false;
     try doc.root.setBoundary("----=_Part 001'()+,-./:=?");
     try std.testing.expectEqualStrings("----=_Part 001'()+,-./:=?", doc.root.boundary);
-    try std.testing.expect(doc.root.boundary_dirty);
+    try std.testing.expect(doc.root.dirty);
 
     const exact70: [70]u8 = @splat('b');
     try doc.root.setBoundary(&exact70);
