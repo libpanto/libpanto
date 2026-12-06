@@ -1,3 +1,9 @@
+//! RFC 2045 Section 6 Content-Transfer-Encoding (CTE) encoders, decoders, and
+//! `7bit`/`8bit` validation.
+//! All functions expect the complete body in one slice (not streamed across
+//! calls) and write output through `Writer` using fixed stack buffers with no
+//! heap allocations.
+
 const std = @import("std");
 const types = @import("abi_types.zig");
 const writer = @import("writer.zig");
@@ -17,6 +23,11 @@ pub const TextCteViolation = enum {
     line_too_long,
 };
 
+/// Encodes `input` using `cte` and streams the result to `w`.
+/// For `7bit` and `8bit`, `input` is validated up front so `EncodingViolation`
+/// fails before any bytes are written. For `base64` and `quoted-printable`,
+/// output is streamed incrementally, so partial bytes may already be written
+/// if `w` fails mid-stream.
 pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
     switch (cte) {
         .cte_auto => try encode(selectAuto(input), input, w),
@@ -43,6 +54,11 @@ pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
     }
 }
 
+/// Decodes `input` from `cte` and streams the result to `w`.
+/// `7bit` and `8bit` pass through verbatim without RFC validation, and
+/// `.cte_auto` is rejected with `UnsupportedEncoding`. For `base64` and
+/// `quoted-printable`, partial bytes may already be written to `w` if
+/// `InvalidSyntax` or `WriteFailed` occurs mid-stream.
 pub fn decode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
     switch (cte) {
         .cte_binary => try w.writeAll(input),
@@ -136,6 +152,8 @@ pub fn selectAuto(input: []const u8) types.PantoCTE {
 
 fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
     const hex = "0123456789ABCDEF";
+    // Batch small 1-3 byte writes in a stack buffer to avoid crossing the C
+    // writer callback boundary on every character.
     const Buf = struct {
         data: [4096]u8 = undefined,
         len: usize = 0,
@@ -172,10 +190,14 @@ fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
 
         const next = i + 1;
         const is_eol = (next == input.len) or (input[next] == '\r' and next + 1 < input.len and input[next + 1] == '\n');
+        // RFC 2045 Section 6.7 caps lines at 76 chars. If more bytes follow on
+        // this logical line, reserve column 76 for a soft-break '='.
         const max_col: usize = if (is_eol) 76 else 75;
 
         const b = input[i];
         const is_ws = (b == ' ' or b == '\t');
+        // Trailing SPACE/TAB before CRLF or EOF must be escaped (=20/=09) because
+        // RFC 2045 Section 6.7 strips unencoded trailing whitespace on decode.
         const is_literal = (b >= 33 and b <= 126 and b != '=') or (is_ws and !is_eol);
 
         if (is_literal) {
@@ -270,6 +292,8 @@ fn decodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
     try w.writeAll(input[start..tail_end]);
 }
 
+// RFC 2045 Section 6.7 specifies uppercase hex digits, but lowercase is
+// accepted on decode for interoperability; the encoder always emits uppercase.
 fn hexVal(b: u8) ?u8 {
     if (b >= '0' and b <= '9') {
         return b - '0';
@@ -322,10 +346,15 @@ fn decodeCleanChunk(chunk: []const u8, w: *writer.Writer) Error!void {
 }
 
 fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
-    // Strip whitespace (\r, \n, \t, and ' ').
-    // Buffer size must be a multiple of 4 so chunked decoding aligns with 4-char Base64 groups.
+    // Strip whitespace (\r, \n, \t, and ' ') because std.base64 rejects it,
+    // while MIME Base64 wraps lines with CRLF and real-world messages include
+    // spaces/tabs. Buffer size must be a multiple of 4 so chunked decoding
+    // aligns with 4-char Base64 groups.
     var clean: [4096]u8 = undefined;
     var p: usize = 0;
+    // Track '=' padding across chunks: std.base64 only validates padding within
+    // a single chunk, so without this flag a chunk ending in '=' followed by
+    // more data in the next chunk would silently succeed.
     var saw_padding = false;
 
     for (input) |b| {
@@ -354,9 +383,12 @@ fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
     }
 }
 
+/// Scans `input` for the first RFC 2045/5322 `7bit` (`max_byte = 0x7f`) or
+/// `8bit` (`max_byte = 0xff`) violation. Shared with `validate.zig` so encoding
+/// and validation enforce identical rules.
+/// Assumes the full body is passed in one slice; streaming in chunks would
+/// require carrying `line_len` across calls for the 998-octet line limit.
 pub fn findTextCteViolation(input: []const u8, max_byte: u8) ?TextCteViolation {
-    // Assumes the full buffer is passed at once rather than streamed in chunks.
-    // If streamed in chunks later, track line_len across chunks for the 998-octet RFC limit.
     var line_len: usize = 0;
     var i: usize = 0;
     while (i < input.len) {
