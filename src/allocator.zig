@@ -1,3 +1,8 @@
+//! Allocator bridge adapting the C ABI `panto_allocator_t` vtable into Zig's
+//! `std.mem.Allocator` (falling back to `std.heap.smp_allocator` when `NULL`).
+//! All custom C allocators must go through this module so `struct_size` checks,
+//! alignment padding, and pointer-overflow guards live in one place.
+
 const std = @import("std");
 const abi_types = @import("abi_types.zig");
 
@@ -6,10 +11,14 @@ const InitError = error{
     InvalidArgument,
 };
 
-// Allocator interface that bridges C allocator or uses built in zig allocator when C allocator is not provided.
+/// Wraps an optional C `panto_allocator_t` or defaults to `std.heap.smp_allocator`.
+/// The vtable is copied by value in `init()`, so callers may pass a stack-local
+/// `panto_allocator_t`, but `ctx` must outlive all allocations made through it.
 pub const BackingAllocator = struct {
     custom_allocator: ?abi_types.PantoAllocator,
 
+    /// Validates `raw` and copies its vtable by value.
+    /// When `raw` is null, `allocator()` returns Zig's built-in `smp_allocator`.
     pub fn init(raw: ?*const abi_types.PantoAllocator) InitError!BackingAllocator {
         if (raw) |a| {
             if (a.struct_size != @sizeOf(abi_types.PantoAllocator)) {
@@ -24,11 +33,7 @@ pub const BackingAllocator = struct {
                 return InitError.InvalidArgument;
             }
 
-            // allow nullable realloc, we're currently not using it.
-            // if (a.realloc == null) {
-            //     return InitError.InvalidArgument;
-            // }
-
+            // `realloc` is optional because `remap()` always returns null (see below).
             return BackingAllocator{
                 .custom_allocator = a.*,
             };
@@ -39,6 +44,10 @@ pub const BackingAllocator = struct {
         };
     }
 
+    /// Returns a `std.mem.Allocator` backed by the custom C allocator or `smp_allocator`
+    /// (thread-safe, zero-libc default).
+    /// When a custom allocator is configured, the returned `Allocator` stores a pointer to
+    /// `self.custom_allocator`; do not move `BackingAllocator` in memory while in use.
     pub fn allocator(self: *BackingAllocator) std.mem.Allocator {
         if (self.custom_allocator) |*custom| {
             const vtable: std.mem.Allocator.VTable = .{
@@ -84,6 +93,8 @@ pub const BackingAllocator = struct {
             return null;
         };
 
+        // Guard against a buggy C allocator returning a wrapping/sentinel address
+        // (such as (void*)-1 / MAP_FAILED) instead of NULL.
         const raw_addr = @intFromPtr(raw_ptr);
         const end_addr = std.math.add(usize, raw_addr, total) catch {
             a.free.?(a.ctx, raw_ptr);
@@ -122,6 +133,9 @@ pub const BackingAllocator = struct {
     }
 
     fn remap(this: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        // Because `alloc()` inserts variable alignment padding before the payload, C's
+        // `realloc(raw_ptr, ...)` could relocate the buffer to a different alignment offset
+        // and shift payload bytes. Returning null forces Zig's safe alloc+memcpy+free path.
         _ = this;
         _ = memory;
         _ = alignment;
