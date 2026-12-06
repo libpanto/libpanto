@@ -1,3 +1,7 @@
+//! Streaming writer adapters from Zig to C ABI panto_writer_t.
+//! This is the only interface for writer use in Zig. We should never bridge
+//! panto_writer_t elsewhere or use the C ABI directly.
+
 const std = @import("std");
 const types = @import("abi_types.zig");
 
@@ -15,9 +19,12 @@ fn noopWriteCallback(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) typ
     return .ok;
 }
 
+/// Non-owning adapter to C write callback.
+/// Callers must ensure `ctx` outlives the `Writer`.
 pub const Writer = struct {
     ctx: ?*anyopaque,
     write_fn: *const fn (ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) types.PantoStatus,
+    /// Exact status returned by the most recent `write_fn` call
     last_status: types.PantoStatus,
 
     pub fn init(writer: types.PantoWriter) InitError!Writer {
@@ -35,6 +42,7 @@ pub const Writer = struct {
     }
 
     pub fn writeAll(self: *Writer, bytes: []const u8) WriteError!void {
+        // Never call C write_fn with len == 0 (empty Zig slice .ptr can be an unmapped sentinel).
         if (bytes.len == 0) {
             return;
         }
@@ -55,6 +63,8 @@ pub const Writer = struct {
     }
 };
 
+/// Provides in-memory Writer that automatically grows memory buffer
+/// when written to it.
 pub const ByteCollector = struct {
     alloc: std.mem.Allocator,
     list: std.ArrayList(u8) = .empty,
@@ -71,6 +81,7 @@ pub const ByteCollector = struct {
         return self.list.items;
     }
 
+    /// Returned Writer stores a pointer to `self`; do not move or deinit ByteCollector while in use.
     pub fn writer(self: *ByteCollector) Writer {
         return .{
             .ctx = self,
