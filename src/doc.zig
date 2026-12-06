@@ -1,3 +1,15 @@
+//! Core MIME tree model (`Document`, `Part`, `Body`, `Diagnostic`).
+//!
+//! Lifetime model:
+//! - Every `Part`, header copy, body copy, and diagnostic lives in `Document.arena`
+//!   and is freed all at once in `Document.destroy()`.
+//! - Removing or destroying a `Part` sets `destroyed = true` (tombstone) rather
+//!   than freeing memory early, so stale C handles return `InvalidState` instead
+//!   of use-after-free.
+//! - `Document.source` is a non-owning view of the parsed input buffer (empty for
+//!   newly created documents); untouched parsed parts and headers point into it,
+//!   so callers must keep that buffer alive until `Document.destroy()`.
+
 const alloc = @import("allocator.zig");
 const abi_types = @import("abi_types.zig");
 const std = @import("std");
@@ -39,6 +51,9 @@ pub const Document = struct {
 
         var backing = try alloc.BackingAllocator.init(raw_allocator);
 
+        // Allocate `Document` on the heap before initializing `arena`:
+        // `BackingAllocator.allocator()` stores a pointer to `self.custom_allocator`,
+        // so `doc.backing` must sit at its final heap address first.
         const doc = try backing.allocator().create(Document);
         doc.backing = backing;
         doc.source = "";
@@ -60,6 +75,8 @@ pub const Document = struct {
 
     pub fn destroy(self: *Document) void {
         self.arena.deinit();
+        // Copy `BackingAllocator` onto the stack before freeing `self`, since
+        // `destroy(self)` invalidates `self.backing`.
         var backing = self.backing;
         backing.allocator().destroy(self);
     }
@@ -96,6 +113,9 @@ pub const Document = struct {
         return new_part;
     }
 
+    /// Replaces `self.root` with a detached part from the same document and
+    /// returns the previous root. The previous root becomes detached (not
+    /// destroyed) so callers can re-attach it elsewhere or call `destroyDetached()`.
     pub fn setRoot(self: *Document, new_root: *Part) Error!*Part {
         if (new_root.doc != self) {
             return Error.InvalidArgument;
@@ -118,12 +138,25 @@ pub const Document = struct {
     }
 };
 
+/// Leaf part body storage.
+/// `.raw` holds already transfer-encoded bytes (either a zero-copy view into
+/// `doc.source` from parsing, or an arena copy from `setBodyRaw()`).
+/// `.decoded` holds unencoded payload bytes from `setBodyDecoded()`; transfer
+/// encoding is deferred until serialization so callers can inspect or edit the
+/// part without paying for intermediate encoding passes.
 pub const Body = union(enum) {
     empty,
     raw: []const u8,
     decoded: []const u8,
 };
 
+/// A node in the MIME tree (`.leaf`, `.multipart`, or `.message`).
+/// Dirty flags control serializer fast paths: `dirty` bubbles up to all
+/// ancestors via `markDirty()` so untouched subtrees can be copied verbatim
+/// from `raw_span`, while granular flags (`headers_dirty`, `boundary_dirty`,
+/// `body_dirty`) allow reusing untouched sections of a modified part.
+/// Defaults (`dirty = true`, spans invalid) assume a newly created part; the
+/// parser clears `dirty` and populates spans for untouched parsed parts.
 pub const Part = struct {
     doc: *Document,
     kind: abi_types.PantoPartKind,
@@ -145,6 +178,9 @@ pub const Part = struct {
     body: Body = .empty,
     body_dirty: bool = false,
 
+    /// Inserts a detached `child` from the same document at `idx`.
+    /// Reparenting an attached part requires calling `detachChild()` first.
+    /// Enforces arity (`.leaf` = 0 children, `.message` = 0..1) and rejects cycles.
     pub fn insertChild(self: *Part, idx: usize, child: *Part) Error!void {
         if (child.doc != self.doc) {
             return Error.InvalidArgument;
@@ -200,7 +236,8 @@ pub const Part = struct {
     pub fn removeChild(self: *Part, idx: usize) Error!void {
         const child = try self.detachChild(idx);
         child.markDestroyedSubtree();
-        // TODO should we free memory here?
+        // Memory is intentionally retained in `Document.arena` until `Document.destroy()`
+        // so the `destroyed` tombstone stays readable if a stale handle is used.
     }
 
     pub fn moveChild(self: *Part, from_idx: usize, to_idx: usize) Error!void {
@@ -303,6 +340,9 @@ pub const Part = struct {
         self.markDirty();
     }
 
+    /// Replaces the first case-insensitive match for `name` in place (preserving
+    /// its original name casing and position) and removes any later duplicates.
+    /// Appends a new header if `name` is not present.
     pub fn setHeader(self: *Part, name: []const u8, value: []const u8) Error!void {
         if (self.destroyed) {
             return Error.InvalidState;
@@ -399,6 +439,9 @@ pub const Part = struct {
         }
     }
 
+    /// Sets an explicit RFC 2046 boundary for a `.multipart` part.
+    /// Passing `""` clears the explicit boundary so the serializer will
+    /// auto-generate a collision-free one.
     pub fn setBoundary(self: *Part, boundary: []const u8) Error!void {
         if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
             return Error.InvalidState;
@@ -544,6 +587,9 @@ pub const Part = struct {
         return abi_types.PantoCTE.cte_unknown;
     }
 
+    /// Returns raw transfer-encoded bytes for a `.leaf` part, or `""` if the
+    /// part is non-leaf, empty, or holds a `.decoded` body (whose encoding is
+    /// deferred until serialization).
     pub fn bodyRaw(self: *const Part) []const u8 {
         if (self.kind != .leaf) {
             return "";
@@ -566,6 +612,10 @@ pub const Part = struct {
         };
     }
 
+    /// Stores unencoded payload bytes on a `.leaf` part (copied into the
+    /// document arena) and updates `Content-Transfer-Encoding`.
+    /// `.cte_auto` is resolved immediately via `ctelib.selectAuto()`; actual
+    /// encoding happens during serialization.
     pub fn setBodyDecoded(self: *Part, decoded_bytes: []const u8, target_cte: abi_types.PantoCTE) Error!void {
         if (self.kind != .leaf or self.destroyed) {
             return Error.InvalidState;
@@ -586,6 +636,10 @@ pub const Part = struct {
         self.markDirty();
     }
 
+    /// Stores already transfer-encoded bytes on a `.leaf` part (copied into the
+    /// document arena). Updates `Content-Transfer-Encoding` for standard CTEs,
+    /// or leaves the existing header untouched for `.cte_auto`/`.cte_unknown`
+    /// so custom `x-` encodings can be preserved.
     pub fn setBodyRaw(self: *Part, encoded_bytes: []const u8, encoding: abi_types.PantoCTE) Error!void {
         if (self.kind != .leaf or self.destroyed) {
             return Error.InvalidState;

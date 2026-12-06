@@ -1,3 +1,16 @@
+//! Two-phase, const-safe MIME serializer.
+//!
+//! 1. Pre-flight validation & boundary resolution (`validatePart`): runs before
+//!    any bytes are written to `w`, so invalid state, CTE encoding violations,
+//!    or boundary collisions fail cleanly with 0 bytes emitted.
+//! 2. Streaming emission (`writePartInner`): writes directly to `Writer` without
+//!    buffering the whole message, using lossless span fast paths (`raw_span`,
+//!    `header_span`, `h.span`, `body_span`) whenever parts are clean,
+//!    `canonicalize == false`, and `line_ending == .preserve`.
+//!
+//! Serialization never mutates `Document` or `Part`; auto-generated or
+//! regenerated boundaries live in a per-call `BoundaryMap`.
+
 const std = @import("std");
 const doclib = @import("doc.zig");
 const headerslib = @import("headers.zig");
@@ -16,6 +29,10 @@ pub const Error = error{
     WriteFailed,
 };
 
+/// Serialization options.
+/// `canonicalize = true` disables all raw-span fast paths so headers and bodies
+/// are reformatted. `line_ending == .preserve` keeps original line endings on
+/// untouched spans and uses `\r\n` for newly formatted headers and delimiters.
 pub const Options = struct {
     canonicalize: bool = false,
     ensure_mime_version: bool = false,
@@ -45,9 +62,9 @@ const InlineBoundaryEntry = struct {
     val: BoundaryValue,
 };
 
-/// Const-safe, per-serialization map of resolved multipart boundaries.
-/// Uses a 32-entry stack buffer for typical emails (zero heap allocations)
-/// and spills to an O(1) hash map when a document has >32 multipart entities.
+// Const-safe, per-serialization map of resolved multipart boundaries.
+// Uses a 32-entry stack buffer for typical emails (zero heap allocations)
+// and spills to an O(1) hash map when a document has >32 multipart entities.
 const BoundaryMap = struct {
     inline_buf: [32]InlineBoundaryEntry = undefined,
     inline_len: usize = 0,
@@ -87,6 +104,9 @@ const BoundaryMap = struct {
 };
 
 pub const Serializer = struct {
+    /// Serializes `doc` starting from `doc.root` into `w`.
+    /// Runs pre-flight validation first so non-I/O errors write 0 bytes; partial
+    /// output can only occur if `w` itself fails with `WriteFailed` mid-stream.
     pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *writerlib.Writer) Error!void {
         var bmap = BoundaryMap{};
         defer bmap.deinit();
@@ -94,6 +114,9 @@ pub const Serializer = struct {
         return writePartInner(doc.root, opts, true, &bmap, w);
     }
 
+    /// Serializes a single `part` subtree into `w` with the same pre-flight
+    /// 0-bytes-on-error guarantee as `writeDoc()`. `is_root` controls whether
+    /// `opts.ensure_mime_version` injects `MIME-Version: 1.0`.
     pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
         var bmap = BoundaryMap{};
         defer bmap.deinit();
@@ -156,6 +179,9 @@ pub const Serializer = struct {
         }
     }
 
+    // Validates headers that will be formatted (non-fast-path), including the
+    // slices around a rewritten `boundary=` parameter, so leniently parsed
+    // invalid header bytes cannot cause header injection on output.
     fn validateHeaders(part: *const doclib.Part, resolved_boundary: []const u8, opts: Options, is_root: bool) Error!void {
         if (canUseHeaderBlockFastPath(part, resolved_boundary, opts, is_root)) {
             return;
@@ -350,6 +376,9 @@ pub const Serializer = struct {
         return Error.BoundaryCollision;
     }
 
+    /// Checks whether `--<boundary>` appears in `part`'s preamble or any
+    /// serialized child output, streaming through `ContainsScanner` without
+    /// buffering child bytes. Shared with `validate.zig`.
     pub fn boundaryCollides(part: *const doclib.Part, opts: Options, boundary: []const u8) Error!bool {
         return boundaryCollidesWithMap(part, opts, null, boundary);
     }
@@ -379,6 +408,8 @@ pub const Serializer = struct {
         }
 
         for (part.children.items) |child| {
+            // Reset tail between preamble/children so bytes at the end of one
+            // section plus the start of the next cannot trigger a false match.
             scanner.resetTail();
             var w = writerlib.Writer.init(scanner.pantoWriter()) catch return Error.InvalidState;
             try writePartInner(child, opts, false, bmap, &w);
@@ -469,6 +500,10 @@ pub const Serializer = struct {
     }
 };
 
+// Streaming substring matcher used to detect `--<boundary>` across arbitrary
+// write chunks with zero heap allocation. RFC 2046 caps boundaries at 70 bytes
+// (`--<boundary>` <= 72), so retaining the last `needle.len - 1` bytes in `tail`
+// (and stitching into `window[144]`) catches any split match.
 const ContainsScanner = struct {
     needle: []const u8,
     tail: [72]u8 = @splat(0),

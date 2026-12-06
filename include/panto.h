@@ -79,7 +79,7 @@ enum {
     PANTO_ERR_OUT_OF_RANGE         = 10u, /* index exceeds count */
     PANTO_ERR_BOUNDARY_COLLISION   = 11u, /* boundary occurs in body and auto-regen disabled/failed */
     PANTO_ERR_ENCODING_VIOLATION   = 12u, /* e.g., 7bit >0x7F/NUL/>998 line, or base64 on multipart */
-    PANTO_ERR_IO                   = 13u  /* reader/writer callback returned an error */
+    PANTO_ERR_IO                   = 13u  /* writer callback returned an error */
 };
 
 /**
@@ -97,7 +97,7 @@ enum {
  */
 typedef uint32_t panto_cte_t;
 enum {
-    PANTO_CTE_AUTO             = 0u, /* pick RFC-compliant encoding automatically on write */
+    PANTO_CTE_AUTO             = 0u, /* auto-select among 7bit, quoted-printable, or base64 */
     PANTO_CTE_7BIT             = 1u,
     PANTO_CTE_8BIT             = 2u,
     PANTO_CTE_BINARY           = 3u,
@@ -222,6 +222,9 @@ typedef struct {
 /**
  * Caller-allocated error detail struct.
  * Always optional (callers may pass NULL to any function taking panto_error_t*).
+ * When passing a non-NULL pointer, callers must initialize it with
+ * panto_error_init() (or set struct_size = sizeof(panto_error_t)), otherwise
+ * the call returns PANTO_ERR_ABI_MISMATCH.
  * Because message is stored inline, no free/cleanup call is required.
  */
 typedef struct {
@@ -237,10 +240,12 @@ typedef struct {
  * Optional custom allocator vtable.
  * Pass NULL wherever a const panto_allocator_t* is accepted to use the library's
  * built-in default allocator.
+ * The vtable struct is copied by value (stack-local structs are safe), but `ctx`
+ * must outlive the panto_doc_t or any allocations made through it.
  * Semantics match standard C malloc / realloc / free:
- *  - alloc(ctx, size) returns NULL on failure.
- *  - realloc(ctx, ptr, new_size) behaves like C realloc.
- *  - free(ctx, ptr) ignores ptr == NULL.
+ *  - alloc(ctx, size) is required and returns NULL on failure.
+ *  - realloc(ctx, ptr, new_size) is optional (may be NULL; currently unused).
+ *  - free(ctx, ptr) is required and must ignore ptr == NULL.
  */
 typedef struct {
     uint32_t struct_size; /* must be sizeof(panto_allocator_t) */
@@ -314,6 +319,8 @@ typedef struct {
 
 /**
  * Callback invoked by panto_doc_validate() for each diagnostic found.
+ * `diag` is stack-allocated for the duration of the callback; copy any fields
+ * needed after returning.
  * Return false to stop validation early, true to continue.
  */
 typedef bool (*panto_diag_callback_t)(void *ctx, const panto_diagnostic_t *diag);
@@ -417,6 +424,7 @@ PANTO_API size_t panto_doc_parse_diagnostic_count(const panto_doc_t *doc);
 /**
  * Read the parse diagnostic at index `idx`.
  * Caller must set `out->struct_size = sizeof(panto_diagnostic_t)`.
+ * `out->part` is set to NULL if the affected part was later removed/destroyed.
  */
 PANTO_API panto_status_t panto_doc_parse_diagnostic_at(const panto_doc_t *doc,
                                                        size_t idx,
@@ -467,8 +475,8 @@ PANTO_API const panto_part_t *panto_part_child_at_const(const panto_part_t *part
 
 /**
  * Allocate a new detached entity owned by `doc`.
- * Insert it via panto_part_insert_child() or panto_doc_set_root(), or free it
- * early with panto_part_destroy().
+ * Insert it via panto_part_insert_child() or panto_doc_set_root(), or
+ * invalidate it early with panto_part_destroy().
  */
 PANTO_API panto_status_t panto_part_new(panto_doc_t *doc,
                                         panto_part_kind_t kind,
@@ -677,6 +685,9 @@ PANTO_API panto_status_t panto_part_set_body_decoded(panto_part_t *part,
  * Replace a PANTO_PART_LEAF entity's payload with caller-provided pre-encoded
  * bytes matching `cte`. Useful for lossless injection or custom transfer
  * encodings without re-encoding.
+ * Standard CTEs (7bit, 8bit, binary, quoted-printable, base64) update the
+ * part's Content-Transfer-Encoding header; PANTO_CTE_AUTO and PANTO_CTE_UNKNOWN
+ * leave any existing Content-Transfer-Encoding header untouched.
  */
 PANTO_API panto_status_t panto_part_set_body_raw(panto_part_t *part,
                                                  panto_slice_t encoded_bytes,
@@ -721,13 +732,24 @@ PANTO_API panto_status_t panto_part_write(const panto_part_t *part,
  *  Stateless Content-Transfer-Encoding Codecs                               *
  * ========================================================================= */
 
-/** Decode raw transfer-encoded bytes using `cte` and stream output to `writer`. */
+/**
+ * Decode raw transfer-encoded bytes using `cte` and stream output to `writer`.
+ * Expects the complete body in `input` (not streamed across multiple calls).
+ * 7bit and 8bit pass through verbatim without RFC validation; PANTO_CTE_AUTO
+ * returns PANTO_ERR_UNSUPPORTED_ENCODING.
+ */
 PANTO_API panto_status_t panto_cte_decode_to_writer(panto_cte_t cte,
                                                     panto_slice_t input,
                                                     panto_writer_t writer,
                                                     panto_error_t *err);
 
-/** Encode raw payload bytes using `cte` (e.g. 76-col wrapped base64 / binary QP) to `writer`. */
+/**
+ * Encode raw payload bytes using `cte` (e.g. 76-col wrapped base64 / binary QP)
+ * and stream output to `writer`.
+ * Expects the complete body in `input` (not streamed across multiple calls).
+ * For 7bit and 8bit, `input` is validated up front so PANTO_ERR_ENCODING_VIOLATION
+ * fails before any bytes are written. Accepts PANTO_CTE_AUTO.
+ */
 PANTO_API panto_status_t panto_cte_encode_to_writer(panto_cte_t cte,
                                                     panto_slice_t input,
                                                     panto_writer_t writer,

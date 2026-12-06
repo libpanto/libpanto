@@ -1,3 +1,9 @@
+//! Read-only structural and RFC validator for `Document` trees.
+//! Never mutates `doc`: diagnostics are streamed to a caller callback instead of
+//! being stored in `doc.diagnostics`, validation stops early if the callback
+//! returns `false`, and only `.err`-severity diagnostics affect the returned
+//! status (warnings alone return `.ok`).
+
 const std = @import("std");
 const abi_types = @import("abi_types.zig");
 const ctelib = @import("cte.zig");
@@ -6,11 +12,19 @@ const headerlib = @import("headers.zig");
 const serializerlib = @import("serializer.zig");
 const writerlib = @import("writer.zig");
 
+/// Summary returned by `validateDoc()`.
+/// `status` is the first `.err`-severity status encountered (or `.ok` if only
+/// warnings or no diagnostics were emitted). `message` points to a static string
+/// literal and does not depend on `Document` lifetime.
 pub const Result = struct {
     status: abi_types.PantoStatus = .ok,
     message: []const u8 = "",
 };
 
+/// Validates `doc` recursively from `doc.root` without modifying it.
+/// `cb` is optional; passing `null` still computes and returns the first error
+/// status. The `PantoDiagnostic` pointer passed to `cb` is stack-allocated for
+/// the duration of the callback, so callers must copy any fields they keep.
 pub fn validateDoc(
     doc: *const doclib.Document,
     cb: abi_types.PantoDiagCallback,
@@ -21,7 +35,7 @@ pub fn validateDoc(
         .ctx = ctx,
     };
 
-    // RFC 2045 §4: root MIME entity should include MIME-Version.
+    // RFC 2045 Section 4: root MIME entity should include MIME-Version.
     if (doc.root.findHeader("MIME-Version", 0) == null) {
         v.emit(
             .missing_mime_version,
@@ -124,6 +138,9 @@ const Validator = struct {
                     .err_invalid_header,
                 );
             }
+            // Duplicate Content-Type or Content-Transfer-Encoding is an error
+            // (not a warning) to prevent MIME smuggling when parsers disagree
+            // on first vs. last header.
             if (headerlib.Header.eqlIgnoreCase(h.name, "Content-Type")) {
                 ct_count += 1;
                 if (ct_count > 1) {
@@ -163,7 +180,7 @@ const Validator = struct {
             );
         }
 
-        // RFC 2045 §6.4 + RFC 6532 §3.5: multipart/* and message/rfc822 cannot use base64 or QP;
+        // RFC 2045 Section 6.4 + RFC 6532 Section 3.5: multipart/* and message/rfc822 cannot use base64 or QP;
         // message/global permits any CTE.
         const is_restricted_composite = (part.kind == .multipart or part.kind == .message or part.isMessageRfc822()) and !part.isMessageGlobal();
         if (is_restricted_composite) {
@@ -210,6 +227,8 @@ const Validator = struct {
     }
 
     fn validateLeafBody(self: *Validator, part: *const doclib.Part, cte: abi_types.PantoCTE) void {
+        // Discard output via nullWriter() so Base64/QP decoding and .decoded
+        // encoding can be validated in one pass with zero output allocation.
         var nw = writerlib.Writer.nullWriter();
 
         switch (part.body) {
@@ -254,6 +273,9 @@ const Validator = struct {
                 }
             },
             .decoded => |bytes| {
+                // Check 7bit/8bit with findTextCteViolation() rather than ctelib.encode()
+                // so we emit specific diagnostic codes (.bare_cr, .bare_lf, .line_too_long)
+                // instead of a generic EncodingViolation.
                 if (cte == .cte_7bit or cte == .cte_8bit) {
                     const is_7bit = cte == .cte_7bit;
                     if (ctelib.findTextCteViolation(bytes, if (is_7bit) 0x7f else 0xff)) |v| {
@@ -349,6 +371,7 @@ const Validator = struct {
                     break;
                 }
                 const cid = getContentId(child) orelse continue;
+                // Best-effort under OOM so non-fallible validateDoc() degrades gracefully.
                 const gop = seen.getOrPut(std.heap.smp_allocator, cid) catch break;
                 if (gop.found_existing) {
                     self.emit(
@@ -364,6 +387,8 @@ const Validator = struct {
         }
 
         // Check explicit boundary collision against preamble and children.
+        // An empty boundary is skipped because the serializer auto-generates a
+        // collision-free one; OOM/error falls back to false to keep validateDoc() non-fallible.
         if (part.boundary.len > 0 and !self.stopped) {
             const collides = serializerlib.Serializer.boundaryCollides(part, .{}, part.boundary) catch false;
             if (collides) {

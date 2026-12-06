@@ -1,3 +1,15 @@
+//! Recursive MIME / RFC 5322 parser producing a zero-copy `Document` tree.
+//!
+//! Key contracts:
+//! - Input lifetime: when `borrow` is `true`, `doc.source` points directly at
+//!   the caller's `input` buffer (no copy; caller must keep it alive until
+//!   `Document.destroy()`). When `false`, `input` is copied into `doc.arena`.
+//! - Strict vs. lenient: `.strict` fails immediately and populates `ErrorDetail`;
+//!   `.lenient` records `.warning` diagnostics in `doc.diagnostics` and continues.
+//! - Lossless spans: parsed parts and headers record exact byte spans in
+//!   `doc.source` and start clean (`dirty = false`) so untouched subtrees can be
+//!   serialized verbatim.
+
 const abi_types = @import("abi_types.zig");
 const doclib = @import("doc.zig");
 const std = @import("std");
@@ -11,6 +23,11 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// Parser configuration and DoS limits.
+/// Setting a numeric limit (`max_depth`, `max_parts`, `max_headers_per_part`,
+/// `max_header_bytes`, `max_total_bytes`) to `0` disables that limit, except
+/// `max_line_bytes = 0` which selects the mode default (998 in `.strict`,
+/// 64 KiB in `.lenient`).
 pub const Options = struct {
     mode: abi_types.PantoParseMode = .lenient,
     recursive_message: bool = false,
@@ -47,10 +64,15 @@ pub const Line = struct {
     next_pos: usize, // index after \n, or bytes.len at EOF
 };
 
+/// Parses `input` into a new `Document`.
+/// When `borrow` is `true`, `doc.source` stores a pointer to `input` without
+/// copying, so the caller must keep `input` alive until `doc.destroy()`.
 pub fn parse(input: []const u8, opts: Options, borrow: bool, raw_allocator: ?*const abi_types.PantoAllocator) Error!*doclib.Document {
     return parseWithDetail(input, opts, borrow, raw_allocator, null);
 }
 
+/// Same as `parse()`, but populates `err_detail` (with 1-based line/column and
+/// a static string message) when returning an error.
 pub fn parseWithDetail(
     input: []const u8,
     opts: Options,
@@ -115,6 +137,7 @@ pub const Parser = struct {
         return err;
     }
 
+    // Computed lazily on error rather than tracked per-byte on the hot path.
     fn computeLineCol(source: []const u8, offset: usize) struct { line: u32, column: u32 } {
         const clamped = @min(offset, source.len);
         var line: u32 = 1;
@@ -209,6 +232,8 @@ pub const Parser = struct {
                     try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "invalid folded header continuation value");
                 }
 
+                // Extend `raw_value` directly in `bytes` so folded headers stay a
+                // single contiguous zero-copy slice preserving original EOLs/indentation.
                 const prev = &part.headers.items[part.headers.items.len - 1];
                 prev.raw_value = bytes[last_header_val_start .. line.start + line.content.len];
                 prev.span.len = (base_offset + line.next_pos) - prev.span.offset;
@@ -251,6 +276,7 @@ pub const Parser = struct {
             });
         }
 
+        // Unfold in a second pass once each header's complete folded `raw_value` is known.
         for (part.headers.items) |*h| {
             h.value = try headerlib.Header.unfold(self.doc.arena.allocator(), h.raw_value);
         }
@@ -318,6 +344,9 @@ pub const Parser = struct {
             break :blk param.value;
         } else "";
 
+        // Missing, empty, or >70-byte boundaries cannot be split reliably (fall back
+        // to `.leaf` in lenient mode). Non-bchars syntax or unterminated quotes only
+        // warn in lenient mode because real-world mailers occasionally emit them.
         const missing_or_len = param_opt == null or resolved_b.len == 0 or resolved_b.len > 70;
         const bad_strict_syntax = param_opt != null and (param_opt.?.unterminated_quote or !doclib.Part.isValidBoundary(resolved_b));
 
@@ -375,6 +404,10 @@ pub const Parser = struct {
         var child_start: usize = 0;
         var saw_closing = false;
 
+        // Scan lines directly with `findScalarPos('\n')` instead of `nextLine()` so
+        // binary or long attachment bodies do not trigger header line-length or
+        // bare-LF diagnostics at the framing layer; each child runs `nextLine()` on
+        // its own headers when parsed.
         while (pos < body.len) {
             const line_start = pos;
             const lf_opt = std.mem.findScalarPos(u8, body, pos, '\n');
@@ -402,6 +435,9 @@ pub const Parser = struct {
 
             if (std.mem.startsWith(u8, line_content, "--") and std.mem.startsWith(u8, line_content[2..], boundary)) {
                 const after = line_content[2 + boundary.len ..];
+                // Per RFC 2046 Section 5.1.1, the CRLF/LF immediately before `--<boundary>`
+                // belongs to the delimiter, not to the preamble or preceding child's body,
+                // so `prev_eol_len` is subtracted from `line_start`.
                 if (std.mem.startsWith(u8, after, "--") and isOnlyLinearWs(after[2..])) {
                     // --<boundary>-- (closing delimiter)
                     if (!in_part) {
@@ -493,6 +529,9 @@ pub const Parser = struct {
         }
     }
 
+    // Appends directly to `parent.children` instead of calling `Part.insertChild()`:
+    // freshly parsed children cannot form cycles, and `insertChild()` would mark
+    // ancestors dirty and defeat verbatim serialization of untouched subtrees.
     fn attachParsedChild(self: *Parser, parent: *doclib.Part) Error!*doclib.Part {
         if (self.opts.max_parts > 0 and self.part_count >= self.opts.max_parts) {
             return self.fail(Error.LimitExceeded, parent.body_span.offset, "max_parts limit exceeded");

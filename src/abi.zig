@@ -1,4 +1,13 @@
-//! This module contains C ABI exported functions and types. Everything in here must match include/panto.h
+//! C ABI exported functions and types; every signature and struct layout here
+//! must match `include/panto.h`.
+//!
+//! Boundary conventions:
+//! - Fallible entrypoints call `prepareError(err)` first (validating
+//!   `struct_size` and clearing stale error fields) and zero `out_*` pointers
+//!   before validating inputs.
+//! - Read-only `panto_part_*` getters route through `livePart`/`livePartConst`
+//!   so `null` or destroyed handles return safe defaults instead of stale state.
+//! - All internal Zig errors are translated to `PantoStatus` + `PantoError`.
 const std = @import("std");
 const build_options = @import("build_options");
 const types = @import("abi_types.zig");
@@ -130,6 +139,9 @@ fn allocOwnedBytes(backing: *const alloclib.BackingAllocator, data: []const u8) 
     }
 }
 
+// Callers must pass the same allocator (custom vs. NULL) used to allocate
+// `bytes`: NULL expects the leading `usize` length header from `allocOwnedBytes`,
+// while a custom allocator passes `ptr` directly to `a.free`.
 export fn panto_bytes_free(allocator: ?*const PantoAllocator, bytes: PantoBytes) void {
     const ptr = bytes.ptr orelse return;
 
@@ -283,6 +295,9 @@ fn parseParseOptions(opts: ?*const PantoParseOptions) error{ AbiMismatch, Invali
         return error.InvalidArgument;
     }
 
+    // At the C ABI boundary, 0 for `max_*` DoS limits means "use safe default"
+    // (not "unlimited", unlike internal `parser.Options`), because C callers
+    // commonly zero-initialize `panto_parse_options_t` with only `struct_size` set.
     return .{
         .mode = o.mode,
         .recursive_message = (o.flags & PantoParseFlags.recursive_message) != 0,
@@ -371,6 +386,8 @@ export fn panto_doc_set_root(
     if (out_old_root) |out| {
         out.* = old_root.toOpaque();
     } else {
+        // Caller did not request the previous root; tombstone it immediately
+        // so an unreachable subtree cannot be reused accidentally.
         old_root.markDestroyedSubtree();
     }
     return .ok;
@@ -408,6 +425,7 @@ export fn panto_doc_parse_diagnostic_at(
         .severity = diag.severity,
         .span = diag.span,
         .message = PantoSlice.fromSlice(diag.message),
+        // Return null if the part was later removed/destroyed by tree edits.
         .part = if (diag.part) |p| (if (p.destroyed) null else p.toOpaqueConst()) else null,
     };
     return .ok;
@@ -439,6 +457,8 @@ export fn panto_doc_validate(
 
 const invalid_span: PantoSpan = .{ .offset = 0, .len = 0, .valid = false };
 
+// Shared boundary guards for read-only `panto_part_*` getters so both `null`
+// and destroyed-tombstone handles return safe defaults.
 fn livePart(part: ?*PantoPart) ?*doclib.Part {
     const raw = part orelse return null;
     const p = doclib.Part.fromOpaque(raw);
@@ -1200,6 +1220,8 @@ fn mapSerializerError(err: ?*PantoError, e: serializerlib.Error, w: *const write
     };
 }
 
+// Validates `err.struct_size` and resets `err` up front so callers reusing a
+// single `panto_error_t` across calls never observe stale failure details.
 fn prepareError(err: ?*PantoError) bool {
     if (err) |e| {
         if (e.struct_size != @sizeOf(PantoError)) {

@@ -1,4 +1,9 @@
-//! C ABI types mirroring include/panto.h.
+//! C ABI types mirroring `include/panto.h`.
+//!
+//! - All enums are open `enum(u32)` with `_` so arbitrary `uint32_t` values
+//!   from C do not cause undefined behavior and can be rejected explicitly.
+//! - All structs use `extern struct` with a leading `struct_size: u32` to match
+//!   C99 layout and enable ABI mismatch checks.
 
 const std = @import("std");
 
@@ -140,6 +145,9 @@ pub const PantoSlice = extern struct {
 
     pub const empty: PantoSlice = .{ .ptr = null, .len = 0 };
 
+    /// Converts a Zig slice to a `PantoSlice`, normalizing empty slices to
+    /// `{ .ptr = null, .len = 0 }` instead of exposing Zig's non-null empty
+    /// slice pointer to C.
     pub fn fromSlice(s: []const u8) PantoSlice {
         return .{
             .ptr = if (s.len == 0) null else s.ptr,
@@ -147,6 +155,9 @@ pub const PantoSlice = extern struct {
         };
     }
 
+    /// Converts a C `PantoSlice` to a Zig slice. Treats `len == 0` as empty
+    /// regardless of `ptr`, returns `null` if `ptr == null` with `len > 0`,
+    /// and guards against `ptr + len` address-space wraparound.
     pub fn toSlice(self: PantoSlice) ?[]const u8 {
         if (self.len == 0) {
             return &.{};
@@ -161,6 +172,9 @@ pub const PantoSlice = extern struct {
     }
 };
 
+/// Owned heap buffer returned by `*_to_bytes` C APIs.
+/// Must be released with `panto_bytes_free()` using the same allocator
+/// (`NULL` for default or the matching custom `panto_allocator_t`).
 pub const PantoBytes = extern struct {
     ptr: ?[*]u8,
     len: usize,
