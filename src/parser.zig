@@ -225,7 +225,10 @@ pub const Parser = struct {
                 // Handle folded line continuation per RFC 5322 Section 2.2.3.
                 if (part.headers.items.len == 0) {
                     try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "folded header continuation without preceding header");
-                    continue;
+                    // In lenient mode, treat the first non-header line as the start of the body.
+                    header_end = line.start;
+                    body_start = line.start;
+                    break;
                 }
 
                 if (headerlib.Header.validateValue(line.content)) |_| {} else |_| {
@@ -246,13 +249,19 @@ pub const Parser = struct {
 
             const idx = std.mem.findScalar(u8, line.content, ':') orelse {
                 try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "header line missing ':' separator");
-                continue;
+                // In lenient mode, end the header block here so body text is not dropped
+                // when a message omits the blank separator line (matches Python email/GMime).
+                header_end = line.start;
+                body_start = line.start;
+                break;
             };
 
             const header_name = line.content[0..idx];
             if (headerlib.Header.validateName(header_name)) |_| {} else |_| {
                 try self.warnOrFail(part, .malformed_header, line_span.offset, line_span, "invalid header field name");
-                continue;
+                header_end = line.start;
+                body_start = line.start;
+                break;
             }
 
             // Skip leading SP/HTAB after ':'.
@@ -715,14 +724,23 @@ test "Parser strict vs lenient diagnostics and DoS limits" {
     try std.testing.expect(doc_lenient.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.bare_lf, doc_lenient.diagnostics.items[0].code);
 
-    // Malformed header (missing ':') fails in strict, skipped with diagnostic in lenient
-    const malformed = "not a header\r\nSubject: ok\r\n\r\nhi";
+    // Missing blank separator line / non-header line fails in strict, ends header block in lenient
+    const malformed = "Subject: ok\r\nno blank line before body\r\n";
     try std.testing.expectError(Error.InvalidSyntax, parse(malformed, .{ .mode = .strict }, true, null));
     const doc_mal = try parse(malformed, .{ .mode = .lenient }, true, null);
     defer doc_mal.destroy();
     try std.testing.expectEqual(@as(usize, 1), doc_mal.root.headers.items.len);
     try std.testing.expectEqualStrings("Subject", doc_mal.root.headers.items[0].name);
+    try std.testing.expectEqualStrings("no blank line before body\r\n", doc_mal.root.bodyRaw());
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_mal.diagnostics.items[0].code);
+
+    // Headerless plain text keeps entire content as body in lenient mode
+    const headerless = "just body text\r\nsecond line\r\n";
+    const doc_hl = try parse(headerless, .{ .mode = .lenient }, true, null);
+    defer doc_hl.destroy();
+    try std.testing.expectEqual(@as(usize, 0), doc_hl.root.headers.items.len);
+    try std.testing.expectEqualStrings(headerless, doc_hl.root.bodyRaw());
+    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_hl.diagnostics.items[0].code);
 
     // DoS limits
     try std.testing.expectError(Error.LimitExceeded, parse(malformed, .{ .max_total_bytes = 5 }, true, null));

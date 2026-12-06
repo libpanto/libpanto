@@ -1959,7 +1959,7 @@ test "C ABI parsing: panto_parse_bytes, borrowed, source_bytes, diagnostics, err
     try std.testing.expectEqual(raw.ptr, panto_doc_source_bytes(borrowed_doc).ptr.?);
 
     // 3. Lenient diagnostics inspection + ABI mismatch + out_of_range
-    const bad_lenient = "bad header\r\nSubject: ok\n\nbody";
+    const bad_lenient = "Subject: ok\nbad header\r\nbody";
     var diag_doc: ?*PantoDoc = null;
     try std.testing.expectEqual(PantoStatus.ok, panto_parse_bytes_borrowed(PantoSlice.fromSlice(bad_lenient), &opts, &diag_doc, &err));
     defer panto_doc_destroy(diag_doc);
@@ -1972,7 +1972,7 @@ test "C ABI parsing: panto_parse_bytes, borrowed, source_bytes, diagnostics, err
     try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_doc_parse_diagnostic_at(diag_doc, 0, &diag));
 
     diag.struct_size = @sizeOf(PantoDiagnostic);
-    try std.testing.expectEqual(PantoStatus.ok, panto_doc_parse_diagnostic_at(diag_doc, 0, &diag));
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_parse_diagnostic_at(diag_doc, 1, &diag));
     try std.testing.expectEqual(PantoDiagCode.malformed_header, diag.code);
     try std.testing.expectEqual(PantoDiagSeverity.warning, diag.severity);
     try std.testing.expect(diag.message.len > 0);
