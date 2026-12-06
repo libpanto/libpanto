@@ -30,7 +30,9 @@ pub fn validateDoc(
     cb: abi_types.PantoDiagCallback,
     ctx: ?*anyopaque,
 ) Result {
+    var backing = doc.backing;
     var v = Validator{
+        .allocator = backing.allocator(),
         .cb = cb,
         .ctx = ctx,
     };
@@ -55,6 +57,7 @@ pub fn validateDoc(
 }
 
 const Validator = struct {
+    allocator: std.mem.Allocator,
     cb: abi_types.PantoDiagCallback,
     ctx: ?*anyopaque,
     stopped: bool = false,
@@ -332,7 +335,7 @@ const Validator = struct {
 
         // Check for duplicate Content-ID among direct children in O(P * H) time.
         // Uses a 32-entry stack buffer for typical multiparts (zero heap allocation)
-        // and spills to a temporary StringHashMapUnmanaged on smp_allocator for larger multiparts.
+        // and spills to a temporary StringHashMapUnmanaged on the document's allocator.
         const children = part.children.items;
         if (children.len <= 32) {
             var seen_buf: [32][]const u8 = undefined;
@@ -365,14 +368,14 @@ const Validator = struct {
             }
         } else {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
-            defer seen.deinit(std.heap.smp_allocator);
+            defer seen.deinit(self.allocator);
             for (children) |child| {
                 if (self.stopped) {
                     break;
                 }
                 const cid = getContentId(child) orelse continue;
                 // Best-effort under OOM so non-fallible validateDoc() degrades gracefully.
-                const gop = seen.getOrPut(std.heap.smp_allocator, cid) catch break;
+                const gop = seen.getOrPut(self.allocator, cid) catch break;
                 if (gop.found_existing) {
                     self.emit(
                         .duplicate_content_id,
@@ -618,4 +621,65 @@ test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
         try std.testing.expectEqual(tc.expected_code, cap.code);
         try std.testing.expect(std.mem.indexOf(u8, cap.msg, tc.expected_msg_substr) != null);
     }
+}
+
+test "validateDoc duplicate Content-ID map spillover uses document custom allocator" {
+    const MockAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+
+        const Meta = struct { total: usize };
+
+        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const total = @sizeOf(Meta) + size;
+            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch return null;
+            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
+            meta.total = total;
+            self.allocs += 1;
+            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const p: [*]u8 = @ptrCast(ptr orelse return);
+            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
+            const meta: *const Meta = @ptrCast(base);
+            self.backing.free(base[0..meta.total]);
+            self.frees += 1;
+        }
+    };
+
+    var mock: MockAlloc = .{ .backing = std.testing.allocator };
+    const custom: abi_types.PantoAllocator = .{
+        .struct_size = @sizeOf(abi_types.PantoAllocator),
+        .ctx = &mock,
+        .alloc = &MockAlloc.allocCb,
+        .realloc = null,
+        .free = &MockAlloc.freeCb,
+    };
+
+    const doc = try doclib.Document.create(&custom, .multipart);
+    defer doc.destroy();
+    try doc.root.addHeader("MIME-Version", "1.0");
+    try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"b1\"");
+    try doc.root.setBoundary("b1");
+
+    // 40 children (> 32 inline capacity) triggers hash-map spillover.
+    var cid_buf: [32]u8 = undefined;
+    for (0..40) |i| {
+        const child = try doc.createPart(.leaf);
+        const cid = try std.fmt.bufPrint(&cid_buf, "<id-{d}@example.com>", .{i});
+        try child.addHeader("Content-ID", cid);
+        try child.setBodyRaw("ok", .cte_7bit);
+        try doc.root.insertChild(i, child);
+    }
+
+    const allocs_before = mock.allocs;
+    const frees_before = mock.frees;
+    const res = validateDoc(doc, null, null);
+    try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+    try std.testing.expect(mock.allocs > allocs_before);
+    try std.testing.expectEqual(mock.allocs - allocs_before, mock.frees - frees_before);
 }

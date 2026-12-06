@@ -173,6 +173,10 @@ pub const Part = struct {
     boundary: []const u8 = "",
     preamble: []const u8 = "",
     epilogue: []const u8 = "",
+    // Preserves framing line endings across edits when preamble or epilogue is empty
+    // (e.g. a blank line before the first `--boundary` or trailing CRLF after `--boundary--`).
+    has_preamble_eol: bool = false,
+    closing_eol: []const u8 = "",
     boundary_dirty: bool = false,
 
     body: Body = .empty,
@@ -470,6 +474,7 @@ pub const Part = struct {
             self.preamble = try self.doc.arena.allocator().dupe(u8, preamble);
         } else {
             self.preamble = "";
+            self.has_preamble_eol = false;
         }
 
         self.boundary_dirty = true;
@@ -485,6 +490,7 @@ pub const Part = struct {
             self.epilogue = try self.doc.arena.allocator().dupe(u8, epilogue);
         } else {
             self.epilogue = "";
+            self.closing_eol = "";
         }
 
         self.boundary_dirty = true;

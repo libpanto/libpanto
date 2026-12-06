@@ -64,15 +64,16 @@ const InlineBoundaryEntry = struct {
 
 // Const-safe, per-serialization map of resolved multipart boundaries.
 // Uses a 32-entry stack buffer for typical emails (zero heap allocations)
-// and spills to an O(1) hash map when a document has >32 multipart entities.
+// and spills to an O(1) hash map backed by the document's allocator when >32.
 const BoundaryMap = struct {
+    allocator: std.mem.Allocator,
     inline_buf: [32]InlineBoundaryEntry = undefined,
     inline_len: usize = 0,
     heap: std.AutoHashMapUnmanaged(*const doclib.Part, BoundaryValue) = .empty,
     next_counter: u32 = 1,
 
     fn deinit(self: *BoundaryMap) void {
-        self.heap.deinit(std.heap.smp_allocator);
+        self.heap.deinit(self.allocator);
     }
 
     fn get(self: *const BoundaryMap, part: *const doclib.Part) ?[]const u8 {
@@ -98,7 +99,7 @@ const BoundaryMap = struct {
             };
             self.inline_len += 1;
         } else {
-            try self.heap.put(std.heap.smp_allocator, part, val);
+            try self.heap.put(self.allocator, part, val);
         }
     }
 };
@@ -108,7 +109,8 @@ pub const Serializer = struct {
     /// Runs pre-flight validation first so non-I/O errors write 0 bytes; partial
     /// output can only occur if `w` itself fails with `WriteFailed` mid-stream.
     pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *writerlib.Writer) Error!void {
-        var bmap = BoundaryMap{};
+        var backing = doc.backing;
+        var bmap = BoundaryMap{ .allocator = backing.allocator() };
         defer bmap.deinit();
         try validatePart(doc.root, opts, true, &bmap);
         return writePartInner(doc.root, opts, true, &bmap, w);
@@ -118,7 +120,8 @@ pub const Serializer = struct {
     /// 0-bytes-on-error guarantee as `writeDoc()`. `is_root` controls whether
     /// `opts.ensure_mime_version` injects `MIME-Version: 1.0`.
     pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
-        var bmap = BoundaryMap{};
+        var backing = part.doc.backing;
+        var bmap = BoundaryMap{ .allocator = backing.allocator() };
         defer bmap.deinit();
         try validatePart(part, opts, is_root, &bmap);
         return writePartInner(part, opts, is_root, &bmap, w);
@@ -129,8 +132,10 @@ pub const Serializer = struct {
             return Error.InvalidState;
         }
 
-        // RFC 2045 Section 6.4: composite types (multipart/*, message/*) cannot use base64 or quoted-printable.
-        if (part.kind == .multipart or part.kind == .message) {
+        // RFC 2045 Section 6.4 + RFC 6532 Section 3.5: multipart/* and message/rfc822
+        // cannot use base64 or quoted-printable; message/global permits any CTE.
+        const is_restricted_composite = (part.kind == .multipart or part.kind == .message or part.isMessageRfc822()) and !part.isMessageGlobal();
+        if (is_restricted_composite) {
             const cte = part.cte();
             if (cte == .cte_base64 or cte == .cte_quoted_printable) {
                 return Error.EncodingViolation;
@@ -257,7 +262,7 @@ pub const Serializer = struct {
                 return switch (part.body) {
                     .empty => {},
                     .raw => |bytes| try w.writeAll(bytes),
-                    .decoded => |bytes| try ctelib.encode(part.cte(), bytes, w),
+                    .decoded => |bytes| try ctelib.encodeWithEol(part.cte(), bytes, opts.eol(), w),
                 };
             },
             .message => {
@@ -274,7 +279,7 @@ pub const Serializer = struct {
                 const eol = opts.eol();
                 // RFC 2046 Section 5.1.1: multipart-body := [preamble CRLF] dash-boundary ...
                 // The EOL preceding the first delimiter belongs to the delimiter, not preamble.
-                if (part.preamble.len > 0) {
+                if (part.preamble.len > 0 or part.has_preamble_eol) {
                     try w.writeAll(part.preamble);
                     try w.writeAll(eol);
                 }
@@ -292,8 +297,12 @@ pub const Serializer = struct {
                 try w.writeAll("--");
 
                 if (part.epilogue.len > 0) {
-                    try w.writeAll(eol);
+                    const close_eol = if (opts.line_ending == .preserve and part.closing_eol.len > 0) part.closing_eol else eol;
+                    try w.writeAll(close_eol);
                     try w.writeAll(part.epilogue);
+                } else if (part.closing_eol.len > 0) {
+                    const close_eol = if (opts.line_ending == .preserve) part.closing_eol else eol;
+                    try w.writeAll(close_eol);
                 }
             },
             _ => return Error.InvalidState,
@@ -912,4 +921,160 @@ test "Serializer handles deep nested multiparts (depth=64) without exponential o
     defer doc_auto.destroy();
     var w_auto = writerlib.Writer.nullWriter();
     try Serializer.writeDoc(doc_auto, .{}, &w_auto);
+}
+
+test "Serializer preserves multipart closing and empty preamble EOLs after edits" {
+    const parserlib = @import("parser.zig");
+
+    const raw =
+        "Content-Type: multipart/mixed; boundary=b\r\n" ++
+        "\r\n" ++
+        "\r\n" ++
+        "--b\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "hello\r\n" ++
+        "--b--\r\n";
+
+    const doc = try parserlib.parse(raw, .{}, false, null);
+    defer doc.destroy();
+
+    const child = doc.root.children.items[0];
+    try child.addHeader("X-Edit", "1");
+
+    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink.deinit();
+    var w = sink.writer();
+    try Serializer.writeDoc(doc, .{}, &w);
+
+    try std.testing.expectEqualStrings(
+        "Content-Type: multipart/mixed; boundary=b\r\n" ++
+            "\r\n" ++
+            "\r\n" ++
+            "--b\r\n" ++
+            "Content-Type: text/plain\r\n" ++
+            "X-Edit: 1\r\n" ++
+            "\r\n" ++
+            "hello\r\n" ++
+            "--b--\r\n",
+        sink.items(),
+    );
+}
+
+test "Serializer applies line_ending = .lf to encoded base64 and quoted-printable bodies" {
+    // 1. Base64 > 57 bytes wraps with LF only and decodes identically
+    const doc_b64 = try doclib.Document.create(null, .leaf);
+    defer doc_b64.destroy();
+    const raw_b64: [100]u8 = @splat('A');
+    try doc_b64.root.setBodyDecoded(&raw_b64, .cte_base64);
+
+    var sink_b64 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink_b64.deinit();
+    var w_b64 = sink_b64.writer();
+    try Serializer.writeDoc(doc_b64, .{ .line_ending = .lf }, &w_b64);
+    try std.testing.expect(std.mem.indexOfScalar(u8, sink_b64.items(), '\r') == null);
+
+    const sep_b64 = std.mem.indexOf(u8, sink_b64.items(), "\n\n").?;
+    const body_b64 = sink_b64.items()[sep_b64 + 2 ..];
+    var dec_b64 = writerlib.ByteCollector.init(std.testing.allocator);
+    defer dec_b64.deinit();
+    var dw_b64 = dec_b64.writer();
+    try ctelib.decode(.cte_base64, body_b64, &dw_b64);
+    try std.testing.expectEqualSlices(u8, &raw_b64, dec_b64.items());
+
+    // 2. Quoted-printable (>76 chars + embedded CRLF) wraps with LF only and decodes identically
+    const doc_qp = try doclib.Document.create(null, .leaf);
+    defer doc_qp.destroy();
+    var raw_qp_buf: [80 + 13]u8 = undefined;
+    @memset(raw_qp_buf[0..80], 'a');
+    @memcpy(raw_qp_buf[80..], "\r\nsecond line");
+    const raw_qp: []const u8 = &raw_qp_buf;
+    try doc_qp.root.setBodyDecoded(raw_qp, .cte_quoted_printable);
+
+    var sink_qp = writerlib.ByteCollector.init(std.testing.allocator);
+    defer sink_qp.deinit();
+    var w_qp = sink_qp.writer();
+    try Serializer.writeDoc(doc_qp, .{ .line_ending = .lf }, &w_qp);
+    try std.testing.expect(std.mem.indexOfScalar(u8, sink_qp.items(), '\r') == null);
+
+    const sep_qp = std.mem.indexOf(u8, sink_qp.items(), "\n\n").?;
+    const body_qp = sink_qp.items()[sep_qp + 2 ..];
+    var dec_qp = writerlib.ByteCollector.init(std.testing.allocator);
+    defer dec_qp.deinit();
+    var dw_qp = dec_qp.writer();
+    try ctelib.decode(.cte_quoted_printable, body_qp, &dw_qp);
+    try std.testing.expectEqualStrings(raw_qp, dec_qp.items());
+}
+
+test "Serializer composite CTE rules match validator for message/global and message/rfc822" {
+    // 1. message/global allows base64 even on a .message part (RFC 6532 Section 3.5)
+    const doc_global = try doclib.Document.create(null, .message);
+    defer doc_global.destroy();
+    try doc_global.root.addHeader("Content-Type", "message/global");
+    try doc_global.root.addHeader("Content-Transfer-Encoding", "base64");
+    var nw1 = writerlib.Writer.nullWriter();
+    try Serializer.writeDoc(doc_global, .{}, &nw1);
+
+    // 2. message/rfc822 leaf with base64 is rejected with EncodingViolation (RFC 2045 Section 6.4)
+    const doc_rfc822 = try doclib.Document.create(null, .leaf);
+    defer doc_rfc822.destroy();
+    try doc_rfc822.root.addHeader("Content-Type", "message/rfc822");
+    try doc_rfc822.root.setBodyRaw("YWJj", .cte_base64);
+    var nw2 = writerlib.Writer.nullWriter();
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_rfc822, .{}, &nw2));
+}
+
+test "Serializer BoundaryMap spillover uses document custom allocator" {
+    const MockAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+
+        const Meta = struct { total: usize };
+
+        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const total = @sizeOf(Meta) + size;
+            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch return null;
+            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
+            meta.total = total;
+            self.allocs += 1;
+            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const p: [*]u8 = @ptrCast(ptr orelse return);
+            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
+            const meta: *const Meta = @ptrCast(base);
+            self.backing.free(base[0..meta.total]);
+            self.frees += 1;
+        }
+    };
+
+    var mock: MockAlloc = .{ .backing = std.testing.allocator };
+    const custom: abi_types.PantoAllocator = .{
+        .struct_size = @sizeOf(abi_types.PantoAllocator),
+        .ctx = &mock,
+        .alloc = &MockAlloc.allocCb,
+        .realloc = null,
+        .free = &MockAlloc.freeCb,
+    };
+
+    const doc = try doclib.Document.create(&custom, .multipart);
+    defer doc.destroy();
+
+    // 40 child multiparts (> 32 inline BoundaryMap capacity) triggers heap spillover.
+    for (0..40) |i| {
+        const mp = try doc.createPart(.multipart);
+        try doc.root.insertChild(i, mp);
+    }
+
+    const allocs_before = mock.allocs;
+    const frees_before = mock.frees;
+    var nw = writerlib.Writer.nullWriter();
+    try Serializer.writeDoc(doc, .{}, &nw);
+
+    try std.testing.expect(mock.allocs > allocs_before);
+    try std.testing.expectEqual(mock.allocs - allocs_before, mock.frees - frees_before);
 }

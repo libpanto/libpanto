@@ -442,12 +442,14 @@ pub const Parser = struct {
                     // --<boundary>-- (closing delimiter)
                     if (!in_part) {
                         part.preamble = body[0 .. line_start - prev_eol_len];
+                        part.has_preamble_eol = prev_eol_len > 0;
                     } else {
                         const child_end = if (line_start >= child_start + prev_eol_len) line_start - prev_eol_len else child_start;
                         const child = try self.attachParsedChild(part);
                         try self.parseEntity(child, body_base_offset + child_start, body[child_start..child_end], depth + 1);
                     }
 
+                    part.closing_eol = body[content_end..next_pos];
                     part.epilogue = body[next_pos..];
                     saw_closing = true;
                     break;
@@ -455,6 +457,7 @@ pub const Parser = struct {
                     // --<boundary> (opening / separator delimiter)
                     if (!in_part) {
                         part.preamble = body[0 .. line_start - prev_eol_len];
+                        part.has_preamble_eol = prev_eol_len > 0;
                         in_part = true;
                         child_start = next_pos;
                     } else {

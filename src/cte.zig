@@ -23,14 +23,22 @@ pub const TextCteViolation = enum {
     line_too_long,
 };
 
-/// Encodes `input` using `cte` and streams the result to `w`.
+/// Encodes `input` using `cte` with canonical CRLF line endings and streams the result to `w`.
 /// For `7bit` and `8bit`, `input` is validated up front so `EncodingViolation`
 /// fails before any bytes are written. For `base64` and `quoted-printable`,
 /// output is streamed incrementally, so partial bytes may already be written
 /// if `w` fails mid-stream.
 pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
+    return encodeWithEol(cte, input, "\r\n", w);
+}
+
+/// Same as `encode()`, but uses `eol` (`"\r\n"` or `"\n"`) for transport line
+/// wrapping in `base64` and `quoted-printable`. When `eol` is `"\n"`, hard CRLF
+/// bytes inside `quoted-printable` input are hex-escaped (`=0D=0A`) so the
+/// encoded output stays LF-only without altering the decoded payload.
+pub fn encodeWithEol(cte: types.PantoCTE, input: []const u8, eol: []const u8, w: *writer.Writer) Error!void {
     switch (cte) {
-        .cte_auto => try encode(selectAuto(input), input, w),
+        .cte_auto => try encodeWithEol(selectAuto(input), input, eol, w),
         .cte_binary => try w.writeAll(input),
         .cte_7bit => {
             if (findTextCteViolation(input, 0x7f) != null) {
@@ -45,10 +53,10 @@ pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
             try w.writeAll(input);
         },
         .cte_base64 => {
-            try encodeBase64(input, w);
+            try encodeBase64(input, eol, w);
         },
         .cte_quoted_printable => {
-            try encodeQuotedPrintable(input, w);
+            try encodeQuotedPrintable(input, eol, w);
         },
         else => return Error.UnsupportedEncoding,
     }
@@ -150,8 +158,9 @@ pub fn selectAuto(input: []const u8) types.PantoCTE {
     return .cte_base64;
 }
 
-fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
+fn encodeQuotedPrintable(input: []const u8, eol: []const u8, w: *writer.Writer) Error!void {
     const hex = "0123456789ABCDEF";
+    const crlf_mode = std.mem.eql(u8, eol, "\r\n");
     // Batch small 1-3 byte writes in a stack buffer to avoid crossing the C
     // writer callback boundary on every character.
     const Buf = struct {
@@ -180,8 +189,9 @@ fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
     var i: usize = 0;
 
     while (i < input.len) {
-        // hard CRLF line break passes through verbatim.
-        if (input[i] == '\r' and i + 1 < input.len and input[i + 1] == '\n') {
+        // Hard CRLF line break passes through verbatim in CRLF mode; in LF mode,
+        // it falls through to =0D=0A so output stays LF-only without altering payload.
+        if (crlf_mode and input[i] == '\r' and i + 1 < input.len and input[i + 1] == '\n') {
             try out.append("\r\n");
             line_len = 0;
             i += 2;
@@ -189,7 +199,7 @@ fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
         }
 
         const next = i + 1;
-        const is_eol = (next == input.len) or (input[next] == '\r' and next + 1 < input.len and input[next + 1] == '\n');
+        const is_eol = (next == input.len) or (crlf_mode and input[next] == '\r' and next + 1 < input.len and input[next + 1] == '\n');
         // RFC 2045 Section 6.7 caps lines at 76 chars. If more bytes follow on
         // this logical line, reserve column 76 for a soft-break '='.
         const max_col: usize = if (is_eol) 76 else 75;
@@ -202,14 +212,16 @@ fn encodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
 
         if (is_literal) {
             if (line_len + 1 > max_col) {
-                try out.append("=\r\n");
+                try out.append("=");
+                try out.append(eol);
                 line_len = 0;
             }
             try out.append(&.{b});
             line_len += 1;
         } else {
             if (line_len + 3 > max_col) {
-                try out.append("=\r\n");
+                try out.append("=");
+                try out.append(eol);
                 line_len = 0;
             }
             const esc = [3]u8{ '=', hex[b >> 4], hex[b & 0x0F] };
@@ -307,7 +319,7 @@ fn hexVal(b: u8) ?u8 {
     return null;
 }
 
-fn encodeBase64(input: []const u8, w: *writer.Writer) Error!void {
+fn encodeBase64(input: []const u8, eol: []const u8, w: *writer.Writer) Error!void {
     // base64 takes 3 bytes (24 bits) and splits them into 4 6-bit indices.
     // We need to stay under <= 78 per line including \r\n per RFC.
     // Thus, 57 bytes / 3 = 19 groups * 4 = 76. Which leaves 2 bytes for \r\n.
@@ -321,9 +333,8 @@ fn encodeBase64(input: []const u8, w: *writer.Writer) Error!void {
         const encoded = std.base64.standard.Encoder.encode(&line_buf, chunk);
 
         if (end < input.len) {
-            line_buf[encoded.len] = '\r';
-            line_buf[encoded.len + 1] = '\n';
-            try w.writeAll(line_buf[0 .. encoded.len + 2]);
+            @memcpy(line_buf[encoded.len..][0..eol.len], eol);
+            try w.writeAll(line_buf[0 .. encoded.len + eol.len]);
         } else {
             try w.writeAll(encoded);
         }
