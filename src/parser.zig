@@ -67,8 +67,8 @@ pub const Line = struct {
 /// Parses `input` into a new `Document`.
 /// When `borrow` is `true`, `doc.source` stores a pointer to `input` without
 /// copying, so the caller must keep `input` alive until `doc.destroy()`.
-pub fn parse(input: []const u8, opts: Options, borrow: bool, raw_allocator: ?*const abi_types.PantoAllocator) Error!*doclib.Document {
-    return parseWithDetail(input, opts, borrow, raw_allocator, null);
+pub fn parse(input: []const u8, opts: Options, borrow: bool, allocator: std.mem.Allocator) Error!*doclib.Document {
+    return parseWithDetail(input, opts, borrow, allocator, null);
 }
 
 /// Same as `parse()`, but populates `err_detail` (with 1-based line/column and
@@ -77,7 +77,7 @@ pub fn parseWithDetail(
     input: []const u8,
     opts: Options,
     borrow: bool,
-    raw_allocator: ?*const abi_types.PantoAllocator,
+    allocator: std.mem.Allocator,
     err_detail: ?*ErrorDetail,
 ) Error!*doclib.Document {
     if (opts.max_total_bytes > 0 and input.len > opts.max_total_bytes) {
@@ -94,7 +94,7 @@ pub fn parseWithDetail(
 
     // initialize as leaf because we don't know the input type yet. This will be discovered later
     // by the parser.
-    const doc = doclib.Document.create(raw_allocator, .leaf) catch |e| return switch (e) {
+    const doc = doclib.Document.create(allocator, .leaf) catch |e| return switch (e) {
         error.AbiMismatch => Error.AbiMismatch,
         error.OutOfMemory => Error.OutOfMemory,
         else => Error.InvalidArgument,
@@ -683,7 +683,7 @@ test "Parser parses leaf message with lossless round-trip and surgical edit" {
         "\r\n" ++
         "RAW BODY\r\n";
 
-    const doc = try parse(raw, .{}, false, null);
+    const doc = try parse(raw, .{}, false, std.testing.allocator);
     defer doc.destroy();
 
     try std.testing.expectEqual(@as(usize, 2), doc.root.headers.items.len);
@@ -723,21 +723,21 @@ test "Parser parses leaf message with lossless round-trip and surgical edit" {
 test "Parser strict vs lenient diagnostics and DoS limits" {
     // Bare LF fails in strict mode unless allow_bare_lf is set; records diagnostic in lenient mode
     const bare_lf_msg = "Subject: hi\n\nbody";
-    try std.testing.expectError(Error.InvalidSyntax, parse(bare_lf_msg, .{ .mode = .strict }, true, null));
+    try std.testing.expectError(Error.InvalidSyntax, parse(bare_lf_msg, .{ .mode = .strict }, true, std.testing.allocator));
 
-    const doc_allow = try parse(bare_lf_msg, .{ .mode = .strict, .allow_bare_lf = true }, true, null);
+    const doc_allow = try parse(bare_lf_msg, .{ .mode = .strict, .allow_bare_lf = true }, true, std.testing.allocator);
     defer doc_allow.destroy();
     try std.testing.expectEqual(@as(usize, 0), doc_allow.diagnostics.items.len);
 
-    const doc_lenient = try parse(bare_lf_msg, .{ .mode = .lenient }, true, null);
+    const doc_lenient = try parse(bare_lf_msg, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_lenient.destroy();
     try std.testing.expect(doc_lenient.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.bare_lf, doc_lenient.diagnostics.items[0].code);
 
     // Missing blank separator line / non-header line fails in strict, ends header block in lenient
     const malformed = "Subject: ok\r\nno blank line before body\r\n";
-    try std.testing.expectError(Error.InvalidSyntax, parse(malformed, .{ .mode = .strict }, true, null));
-    const doc_mal = try parse(malformed, .{ .mode = .lenient }, true, null);
+    try std.testing.expectError(Error.InvalidSyntax, parse(malformed, .{ .mode = .strict }, true, std.testing.allocator));
+    const doc_mal = try parse(malformed, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_mal.destroy();
     try std.testing.expectEqual(@as(usize, 1), doc_mal.root.headers.items.len);
     try std.testing.expectEqualStrings("Subject", doc_mal.root.headers.items[0].name);
@@ -746,16 +746,16 @@ test "Parser strict vs lenient diagnostics and DoS limits" {
 
     // Headerless plain text keeps entire content as body in lenient mode
     const headerless = "just body text\r\nsecond line\r\n";
-    const doc_hl = try parse(headerless, .{ .mode = .lenient }, true, null);
+    const doc_hl = try parse(headerless, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_hl.destroy();
     try std.testing.expectEqual(@as(usize, 0), doc_hl.root.headers.items.len);
     try std.testing.expectEqualStrings(headerless, doc_hl.root.bodyRaw());
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_hl.diagnostics.items[0].code);
 
     // DoS limits
-    try std.testing.expectError(Error.LimitExceeded, parse(malformed, .{ .max_total_bytes = 5 }, true, null));
-    try std.testing.expectError(Error.LimitExceeded, parse("A: 1\r\nB: 2\r\n\r\n", .{ .max_headers_per_part = 1 }, true, null));
-    try std.testing.expectError(Error.LimitExceeded, parse("A: 1\r\nB: 2\r\n\r\n", .{ .max_header_bytes = 8 }, true, null));
+    try std.testing.expectError(Error.LimitExceeded, parse(malformed, .{ .max_total_bytes = 5 }, true, std.testing.allocator));
+    try std.testing.expectError(Error.LimitExceeded, parse("A: 1\r\nB: 2\r\n\r\n", .{ .max_headers_per_part = 1 }, true, std.testing.allocator));
+    try std.testing.expectError(Error.LimitExceeded, parse("A: 1\r\nB: 2\r\n\r\n", .{ .max_header_bytes = 8 }, true, std.testing.allocator));
 }
 
 test "Parser parses multipart with preamble, epilogue, nested multiparts, and surgical edits" {
@@ -788,7 +788,7 @@ test "Parser parses multipart with preamble, epilogue, nested multiparts, and su
         "--outer--\r\n" ++
         "Epilogue text";
 
-    const doc = try parse(raw, .{ .mode = .strict }, false, null);
+    const doc = try parse(raw, .{ .mode = .strict }, false, std.testing.allocator);
     defer doc.destroy();
 
     try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
@@ -837,12 +837,12 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
         "hello inner";
 
     // recursive_message = false -> stays leaf
-    const doc_leaf = try parse(rfc822_msg, .{ .recursive_message = false }, true, null);
+    const doc_leaf = try parse(rfc822_msg, .{ .recursive_message = false }, true, std.testing.allocator);
     defer doc_leaf.destroy();
     try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc_leaf.root.kind);
 
     // recursive_message = true -> promoted to .message with 1 child
-    const doc_msg = try parse(rfc822_msg, .{ .recursive_message = true }, true, null);
+    const doc_msg = try parse(rfc822_msg, .{ .recursive_message = true }, true, std.testing.allocator);
     defer doc_msg.destroy();
     try std.testing.expectEqual(abi_types.PantoPartKind.message, doc_msg.root.kind);
     try std.testing.expectEqual(@as(usize, 1), doc_msg.root.children.items.len);
@@ -856,14 +856,14 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
         "Subject: A\r\n" ++
         "\r\n" ++
         "truncated body";
-    try std.testing.expectError(Error.InvalidSyntax, parse(truncated, .{ .mode = .strict }, true, null));
+    try std.testing.expectError(Error.InvalidSyntax, parse(truncated, .{ .mode = .strict }, true, std.testing.allocator));
 
-    const doc_trunc_allow = try parse(truncated, .{ .mode = .strict, .allow_missing_close_boundary = true }, true, null);
+    const doc_trunc_allow = try parse(truncated, .{ .mode = .strict, .allow_missing_close_boundary = true }, true, std.testing.allocator);
     defer doc_trunc_allow.destroy();
     try std.testing.expectEqual(@as(usize, 1), doc_trunc_allow.root.children.items.len);
     try std.testing.expectEqualStrings("truncated body", doc_trunc_allow.root.children.items[0].bodyRaw());
 
-    const doc_trunc_lenient = try parse(truncated, .{ .mode = .lenient }, true, null);
+    const doc_trunc_lenient = try parse(truncated, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_trunc_lenient.destroy();
     try std.testing.expectEqual(@as(usize, 1), doc_trunc_lenient.root.children.items.len);
     try std.testing.expectEqual(@as(usize, 1), doc_trunc_lenient.diagnostics.items.len);
@@ -876,8 +876,8 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
         "Content-Type: message/rfc822\r\n" ++
         "\r\n" ++
         "Subject: TooDeep\r\n\r\nhi";
-    try std.testing.expectError(Error.LimitExceeded, parse(deep_msg, .{ .recursive_message = true, .max_depth = 1 }, true, null));
-    try std.testing.expectError(Error.LimitExceeded, parse(rfc822_msg, .{ .recursive_message = true, .max_parts = 1 }, true, null));
+    try std.testing.expectError(Error.LimitExceeded, parse(deep_msg, .{ .recursive_message = true, .max_depth = 1 }, true, std.testing.allocator));
+    try std.testing.expectError(Error.LimitExceeded, parse(rfc822_msg, .{ .recursive_message = true, .max_parts = 1 }, true, std.testing.allocator));
 }
 
 test "RFC regressions: message/global base64, comments in headers, folded NUL, and preamble blank line" {
@@ -893,7 +893,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "Content-Transfer-Encoding: base64 (RFC 6532)\r\n" ++
         "\r\n" ++
         "U3ViamVjdDogY2Fmw6kNCg0KaGk=";
-    const doc_global = try parse(global_b64, .{ .mode = .strict, .recursive_message = true }, true, null);
+    const doc_global = try parse(global_b64, .{ .mode = .strict, .recursive_message = true }, true, std.testing.allocator);
     defer doc_global.destroy();
     try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc_global.root.kind);
     try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, doc_global.root.cte());
@@ -906,15 +906,15 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "Content-Transfer-Encoding: base64\r\n" ++
         "\r\n" ++
         "YWJj";
-    try std.testing.expectError(Error.InvalidSyntax, parse(rfc822_b64, .{ .mode = .strict, .recursive_message = false }, true, null));
-    const doc_822_lenient = try parse(rfc822_b64, .{ .mode = .lenient, .recursive_message = false }, true, null);
+    try std.testing.expectError(Error.InvalidSyntax, parse(rfc822_b64, .{ .mode = .strict, .recursive_message = false }, true, std.testing.allocator));
+    const doc_822_lenient = try parse(rfc822_b64, .{ .mode = .lenient, .recursive_message = false }, true, std.testing.allocator);
     defer doc_822_lenient.destroy();
     try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validatelib.validateDoc(doc_822_lenient, null, null).status);
 
     // 2. RFC 5322 §2.2: folded continuation line with NUL fails in strict mode, records diagnostic in lenient
     const folded_nul = "Subject: line1\r\n bad\x00cont\r\n\r\nbody";
-    try std.testing.expectError(Error.InvalidSyntax, parse(folded_nul, .{ .mode = .strict }, true, null));
-    const doc_nul = try parse(folded_nul, .{ .mode = .lenient }, true, null);
+    try std.testing.expectError(Error.InvalidSyntax, parse(folded_nul, .{ .mode = .strict }, true, std.testing.allocator));
+    const doc_nul = try parse(folded_nul, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_nul.destroy();
     try std.testing.expect(doc_nul.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_nul.diagnostics.items[0].code);
@@ -931,7 +931,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "\r\n" ++
         "YWJj\r\n" ++
         "--real--";
-    const doc_mp = try parse(comment_mp, .{ .mode = .strict }, false, null);
+    const doc_mp = try parse(comment_mp, .{ .mode = .strict }, false, std.testing.allocator);
     defer doc_mp.destroy();
     try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc_mp.root.kind);
     try std.testing.expectEqualStrings("real", doc_mp.root.boundary);
@@ -959,7 +959,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "\r\n" ++
         "Digest item body\r\n" ++
         "--dig--";
-    const doc_dig = try parse(digest, .{ .mode = .strict, .recursive_message = true }, true, null);
+    const doc_dig = try parse(digest, .{ .mode = .strict, .recursive_message = true }, true, std.testing.allocator);
     defer doc_dig.destroy();
     try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc_dig.root.kind);
     try std.testing.expectEqual(@as(usize, 1), doc_dig.root.children.items.len);
@@ -976,8 +976,8 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "\r\n" ++
         "hi\r\n" ++
         "--trail --";
-    try std.testing.expectError(Error.InvalidSyntax, parse(bad_b, .{ .mode = .strict }, true, null));
-    const doc_bad_b = try parse(bad_b, .{ .mode = .lenient }, true, null);
+    try std.testing.expectError(Error.InvalidSyntax, parse(bad_b, .{ .mode = .strict }, true, std.testing.allocator));
+    const doc_bad_b = try parse(bad_b, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_bad_b.destroy();
     try std.testing.expect(doc_bad_b.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_bad_b.diagnostics.items[0].code);
@@ -999,7 +999,7 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
                 .max_parts = 256,
             };
 
-            if (parse(input, lenient_opts, true, null)) |doc| {
+            if (parse(input, lenient_opts, true, std.testing.allocator)) |doc| {
                 defer doc.destroy();
 
                 _ = validatelib.validateDoc(doc, null, null);
@@ -1029,7 +1029,7 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
                 .max_depth = 16,
                 .max_parts = 256,
             };
-            if (parse(input, strict_opts, true, null)) |sdoc| {
+            if (parse(input, strict_opts, true, std.testing.allocator)) |sdoc| {
                 sdoc.destroy();
             } else |_| {}
         }
@@ -1059,9 +1059,9 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
         "Content-Type: multipart/mixed; boundary=\"smuggled\"\r\n" ++
         "\r\n" ++
         "plain or multipart?";
-    try std.testing.expectError(Error.InvalidSyntax, parse(dup_ct, .{ .mode = .strict }, true, null));
+    try std.testing.expectError(Error.InvalidSyntax, parse(dup_ct, .{ .mode = .strict }, true, std.testing.allocator));
 
-    const doc_ct = try parse(dup_ct, .{ .mode = .lenient }, true, null);
+    const doc_ct = try parse(dup_ct, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_ct.destroy();
     try std.testing.expect(doc_ct.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_ct.diagnostics.items[0].code);
@@ -1075,16 +1075,16 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
         "Content-Transfer-Encoding: base64\r\n" ++
         "\r\n" ++
         "YWJj";
-    try std.testing.expectError(Error.InvalidSyntax, parse(dup_cte, .{ .mode = .strict }, true, null));
+    try std.testing.expectError(Error.InvalidSyntax, parse(dup_cte, .{ .mode = .strict }, true, std.testing.allocator));
 
-    const doc_cte = try parse(dup_cte, .{ .mode = .lenient }, true, null);
+    const doc_cte = try parse(dup_cte, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_cte.destroy();
     try std.testing.expect(doc_cte.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_cte.diagnostics.items[0].code);
     try std.testing.expectEqual(abi_types.PantoStatus.err_invalid_header, validatelib.validateDoc(doc_cte, null, null).status);
 
     // 3. Serializer must not leave a stale colliding boundary on a duplicate Content-Type header
-    const doc_mp = try doclib.Document.create(null, .multipart);
+    const doc_mp = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc_mp.destroy();
     try doc_mp.root.addHeader("Content-Type", "multipart/mixed; boundary=\"collide\"");
     try doc_mp.root.addHeader("Content-Type", "multipart/mixed; boundary=\"collide\"");
@@ -1118,7 +1118,7 @@ test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
         "attached payload\r\n" ++
         "--abc:def--";
 
-    const doc = try parse(msg, .{ .mode = .strict }, true, null);
+    const doc = try parse(msg, .{ .mode = .strict }, true, std.testing.allocator);
     defer doc.destroy();
 
     try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
@@ -1152,7 +1152,7 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
         "hello\r\n" ++
         "--a\rb--";
 
-    const doc_b = try parse(bad_boundary_msg, .{ .mode = .lenient }, true, null);
+    const doc_b = try parse(bad_boundary_msg, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_b.destroy();
 
     // Mutate child to force non-fast-path multipart serialization.
@@ -1181,7 +1181,7 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
         "\r\n" ++
         "body";
 
-    const doc_ctl = try parse(ctl_msg, .{ .mode = .lenient }, true, null);
+    const doc_ctl = try parse(ctl_msg, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_ctl.destroy();
 
     var sink3 = writerlib.ByteCollector.init(std.testing.allocator);
@@ -1205,7 +1205,7 @@ test "Parser and Serializer handle RFC 2231 boundary*= parameter" {
         "signed text\r\n" ++
         "--EeQfGwPcQSOJBaQU--\r\n";
 
-    const doc = try parse(raw, .{ .mode = .strict }, false, null);
+    const doc = try parse(raw, .{ .mode = .strict }, false, std.testing.allocator);
     defer doc.destroy();
 
     try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);

@@ -10,7 +10,6 @@
 //!   newly created documents); untouched parsed parts and headers point into it,
 //!   so callers must keep that buffer alive until `Document.destroy()`.
 
-const alloc = @import("allocator.zig");
 const abi_types = @import("abi_types.zig");
 const std = @import("std");
 const headers = @import("headers.zig");
@@ -40,31 +39,23 @@ pub const Diagnostic = struct {
 };
 
 pub const Document = struct {
-    backing: alloc.BackingAllocator,
+    backing: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     root: *Part,
     source: []const u8,
     diagnostics: std.ArrayList(Diagnostic),
 
-    pub fn create(raw_allocator: ?*const abi_types.PantoAllocator, root_kind: abi_types.PantoPartKind) Error!*Document {
+    pub fn create(allocator: std.mem.Allocator, root_kind: abi_types.PantoPartKind) Error!*Document {
         try validateKind(root_kind);
 
-        var backing = try alloc.BackingAllocator.init(raw_allocator);
-
-        // Allocate `Document` on the heap before initializing `arena`:
-        // `BackingAllocator.allocator()` stores a pointer to `self.custom_allocator`,
-        // so `doc.backing` must sit at its final heap address first.
-        const doc = try backing.allocator().create(Document);
-        doc.backing = backing;
+        const doc = try allocator.create(Document);
+        doc.backing = allocator;
         doc.source = "";
         doc.diagnostics = .empty;
 
-        errdefer {
-            var b = doc.backing;
-            b.allocator().destroy(doc);
-        }
+        errdefer allocator.destroy(doc);
 
-        doc.arena = std.heap.ArenaAllocator.init(doc.backing.allocator());
+        doc.arena = std.heap.ArenaAllocator.init(doc.backing);
         errdefer doc.arena.deinit();
 
         const root = try doc.createPart(root_kind);
@@ -75,10 +66,10 @@ pub const Document = struct {
 
     pub fn destroy(self: *Document) void {
         self.arena.deinit();
-        // Copy `BackingAllocator` onto the stack before freeing `self`, since
+        // Copy `backing` onto the stack before freeing `self`, since
         // `destroy(self)` invalidates `self.backing`.
-        var backing = self.backing;
-        backing.allocator().destroy(self);
+        const backing = self.backing;
+        backing.destroy(self);
     }
 
     pub fn toOpaque(self: *Document) *abi_types.PantoDoc {
@@ -701,9 +692,8 @@ pub const Part = struct {
     }
 };
 
-test "Document.create and destroy with default and custom allocators" {
-    // Default allocator (null)
-    const doc = try Document.create(null, .leaf);
+test "Document.create and destroy" {
+    const doc = try Document.create(std.testing.allocator, .leaf);
     defer doc.destroy();
 
     try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc.root.kind);
@@ -715,62 +705,18 @@ test "Document.create and destroy with default and custom allocators" {
 
     // Invalid root_kind -> InvalidArgument
     const bad_kind: abi_types.PantoPartKind = @fromBackingInt(@intCast(99));
-    try std.testing.expectError(error.InvalidArgument, Document.create(null, bad_kind));
+    try std.testing.expectError(error.InvalidArgument, Document.create(std.testing.allocator, bad_kind));
 
-    // Custom allocator backed by std.testing.allocator verifies zero leaks on destroy
-    const MockAlloc = struct {
-        backing: std.mem.Allocator,
-        allocs: usize = 0,
-        frees: usize = 0,
-
-        const Meta = struct {
-            total: usize,
-        };
-
-        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const total = @sizeOf(Meta) + size;
-            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch {
-                return null;
-            };
-            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
-            meta.total = total;
-            self.allocs += 1;
-            return @ptrCast(mem.ptr + @sizeOf(Meta));
-        }
-
-        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const p: [*]u8 = @ptrCast(ptr orelse return);
-            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
-            const meta: *const Meta = @ptrCast(base);
-            self.backing.free(base[0..meta.total]);
-            self.frees += 1;
-        }
-    };
-
-    var mock: MockAlloc = .{ .backing = std.testing.allocator };
-    const custom: abi_types.PantoAllocator = .{
-        .struct_size = @sizeOf(abi_types.PantoAllocator),
-        .ctx = &mock,
-        .alloc = &MockAlloc.allocCb,
-        .realloc = null,
-        .free = &MockAlloc.freeCb,
-    };
-
-    const custom_doc = try Document.create(&custom, .multipart);
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, custom_doc.root.kind);
-    custom_doc.destroy();
-
-    try std.testing.expect(mock.allocs > 0);
-    try std.testing.expectEqual(mock.allocs, mock.frees);
+    const mp_doc = try Document.create(std.testing.allocator, .multipart);
+    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, mp_doc.root.kind);
+    mp_doc.destroy();
 }
 
 test "Document.createPart and setRoot" {
-    const doc1 = try Document.create(null, .leaf);
+    const doc1 = try Document.create(std.testing.allocator, .leaf);
     defer doc1.destroy();
 
-    const doc2 = try Document.create(null, .leaf);
+    const doc2 = try Document.create(std.testing.allocator, .leaf);
     defer doc2.destroy();
 
     const orig_root = doc1.root;
@@ -804,10 +750,10 @@ test "Document.createPart and setRoot" {
 }
 
 test "Part tree operations: insert, detach, reparent, move, remove, destroy, dirty bubbling" {
-    const doc = try Document.create(null, .multipart);
+    const doc = try Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
-    const other_doc = try Document.create(null, .leaf);
+    const other_doc = try Document.create(std.testing.allocator, .leaf);
     defer other_doc.destroy();
 
     const a = try doc.createPart(.leaf);
@@ -901,7 +847,7 @@ test "Part tree operations: insert, detach, reparent, move, remove, destroy, dir
 }
 
 test "Part header operations: add, insert, find, set, setAt, removeAt, removeAll, and dirty bubbling" {
-    const doc = try Document.create(null, .multipart);
+    const doc = try Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     const child = try doc.createPart(.leaf);
@@ -965,7 +911,7 @@ test "Part header operations: add, insert, find, set, setAt, removeAt, removeAll
 }
 
 test "Part multipart framing metadata: boundary, preamble, epilogue" {
-    const doc = try Document.create(null, .multipart);
+    const doc = try Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     const leaf = try doc.createPart(.leaf);
@@ -1004,7 +950,7 @@ test "Part multipart framing metadata: boundary, preamble, epilogue" {
 }
 
 test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBodyToWriter" {
-    const doc = try Document.create(null, .multipart);
+    const doc = try Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     const leaf = try doc.createPart(.leaf);

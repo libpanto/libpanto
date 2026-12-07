@@ -30,9 +30,8 @@ pub fn validateDoc(
     cb: abi_types.PantoDiagCallback,
     ctx: ?*anyopaque,
 ) Result {
-    var backing = doc.backing;
     var v = Validator{
-        .allocator = backing.allocator(),
+        .allocator = doc.backing,
         .cb = cb,
         .ctx = ctx,
     };
@@ -422,7 +421,7 @@ fn getContentId(part: *const doclib.Part) ?[]const u8 {
 }
 
 test "validateDoc reports warnings and errors without mutating doc and supports early stop" {
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     // Missing MIME-Version (warning), multipart/related missing type= (warning),
@@ -488,7 +487,7 @@ test "validateDoc reports warnings and errors without mutating doc and supports 
 }
 
 test "validateDoc returns ok for a clean RFC-compliant document" {
-    const doc = try doclib.Document.create(null, .leaf);
+    const doc = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc.destroy();
     try doc.root.addHeader("MIME-Version", "1.0");
     try doc.root.addHeader("Content-Type", "text/plain");
@@ -499,7 +498,7 @@ test "validateDoc returns ok for a clean RFC-compliant document" {
 }
 
 test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 2045 Section 2.8)" {
-    const doc = try doclib.Document.create(null, .leaf);
+    const doc = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc.destroy();
     try doc.root.addHeader("MIME-Version", "1.0");
     try doc.root.addHeader("Content-Type", "text/plain; charset=utf-8");
@@ -531,7 +530,7 @@ test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 
 }
 
 test "VULN-05: linear-time duplicate Content-ID detection across many children" {
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
     try doc.root.addHeader("MIME-Version", "1.0");
     try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"b_perf\"");
@@ -609,7 +608,7 @@ test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
     };
 
     for (cases) |tc| {
-        const doc = try doclib.Document.create(null, .leaf);
+        const doc = try doclib.Document.create(std.testing.allocator, .leaf);
         defer doc.destroy();
         try doc.root.addHeader("MIME-Version", "1.0");
         try doc.root.addHeader("Content-Type", "text/plain");
@@ -623,44 +622,50 @@ test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
     }
 }
 
-test "validateDoc duplicate Content-ID map spillover uses document custom allocator" {
-    const MockAlloc = struct {
+test "validateDoc duplicate Content-ID map spillover uses document allocator" {
+    const CountingAlloc = struct {
         backing: std.mem.Allocator,
         allocs: usize = 0,
         frees: usize = 0,
 
-        const Meta = struct { total: usize };
-
-        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const total = @sizeOf(Meta) + size;
-            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch return null;
-            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
-            meta.total = total;
-            self.allocs += 1;
-            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
         }
 
-        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const p: [*]u8 = @ptrCast(ptr orelse return);
-            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
-            const meta: *const Meta = @ptrCast(base);
-            self.backing.free(base[0..meta.total]);
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.allocs += 1;
+            return res;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
             self.frees += 1;
         }
     };
 
-    var mock: MockAlloc = .{ .backing = std.testing.allocator };
-    const custom: abi_types.PantoAllocator = .{
-        .struct_size = @sizeOf(abi_types.PantoAllocator),
-        .ctx = &mock,
-        .alloc = &MockAlloc.allocCb,
-        .realloc = null,
-        .free = &MockAlloc.freeCb,
-    };
-
-    const doc = try doclib.Document.create(&custom, .multipart);
+    var mock: CountingAlloc = .{ .backing = std.testing.allocator };
+    const doc = try doclib.Document.create(mock.allocator(), .multipart);
     defer doc.destroy();
     try doc.root.addHeader("MIME-Version", "1.0");
     try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"b1\"");

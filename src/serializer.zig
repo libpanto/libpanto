@@ -109,8 +109,7 @@ pub const Serializer = struct {
     /// Runs pre-flight validation first so non-I/O errors write 0 bytes; partial
     /// output can only occur if `w` itself fails with `WriteFailed` mid-stream.
     pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *writerlib.Writer) Error!void {
-        var backing = doc.backing;
-        var bmap = BoundaryMap{ .allocator = backing.allocator() };
+        var bmap = BoundaryMap{ .allocator = doc.backing };
         defer bmap.deinit();
         try validatePart(doc.root, opts, true, &bmap);
         return writePartInner(doc.root, opts, true, &bmap, w);
@@ -120,8 +119,7 @@ pub const Serializer = struct {
     /// 0-bytes-on-error guarantee as `writeDoc()`. `is_root` controls whether
     /// `opts.ensure_mime_version` injects `MIME-Version: 1.0`.
     pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
-        var backing = part.doc.backing;
-        var bmap = BoundaryMap{ .allocator = backing.allocator() };
+        var bmap = BoundaryMap{ .allocator = part.doc.backing };
         defer bmap.deinit();
         try validatePart(part, opts, is_root, &bmap);
         return writePartInner(part, opts, is_root, &bmap, w);
@@ -603,7 +601,7 @@ const ContainsScanner = struct {
 };
 
 test "Serializer writes leaf parts with CTE encoding, line endings, and ensure_mime_version" {
-    const doc = try doclib.Document.create(null, .leaf);
+    const doc = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc.destroy();
 
     try doc.root.addHeader("Content-Type", "text/plain; charset=utf-8");
@@ -638,7 +636,7 @@ test "Serializer writes leaf parts with CTE encoding, line endings, and ensure_m
 }
 
 test "Serializer writes encapsulated message/rfc822 parts" {
-    const doc = try doclib.Document.create(null, .message);
+    const doc = try doclib.Document.create(std.testing.allocator, .message);
     defer doc.destroy();
 
     try doc.root.addHeader("Content-Type", "message/rfc822");
@@ -664,7 +662,7 @@ test "Serializer writes encapsulated message/rfc822 parts" {
 }
 
 test "Serializer lossless span fast paths vs canonicalize" {
-    const doc = try doclib.Document.create(null, .leaf);
+    const doc = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc.destroy();
 
     // Simulate a parsed document with non-canonical spacing/casing in source
@@ -705,7 +703,7 @@ test "Serializer lossless span fast paths vs canonicalize" {
 }
 
 test "Serializer writes multipart with explicit boundary, preamble, epilogue, and nested children" {
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     try doc.root.addHeader("Content-Type", "multipart/related; type=\"text/html\"");
@@ -749,7 +747,7 @@ test "Serializer writes multipart with explicit boundary, preamble, epilogue, an
 }
 
 test "Serializer detects boundary collision, auto-regenerates when enabled, and validates pre-flight" {
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"collide\"");
@@ -785,7 +783,7 @@ test "Serializer detects boundary collision, auto-regenerates when enabled, and 
 }
 
 test "Serializer auto-generates distinct boundaries for nested multiparts" {
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     const inner = try doc.createPart(.multipart);
@@ -821,7 +819,7 @@ test "Serializer detects cross-chunk and preamble boundary collisions" {
     try std.testing.expect(scanner.found);
 
     // 2. Preamble collision fails pre-flight with 0 bytes written
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
     try doc.root.setBoundary("prehit");
     try doc.root.setPreamble("oops --prehit in preamble");
@@ -835,7 +833,7 @@ test "Serializer detects cross-chunk and preamble boundary collisions" {
 
 test "Serializer Content-Type boundary parameter edge cases" {
     // Unquoted, uppercase, quoted-fake, and trailing semicolon
-    const doc = try doclib.Document.create(null, .multipart);
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
     defer doc.destroy();
 
     try doc.root.addHeader("Content-Type", "multipart/related; type=\"a; boundary=fake\"; BOUNDARY=old_unquoted; charset=utf-8");
@@ -868,7 +866,7 @@ test "Serializer Content-Type boundary parameter edge cases" {
 
 test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_ending over cached spans" {
     // 1. Leaf decoded 8-bit bytes with 7bit CTE fails pre-flight with 0 bytes written
-    const doc1 = try doclib.Document.create(null, .leaf);
+    const doc1 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc1.destroy();
     try doc1.root.addHeader("Subject", "Bad7Bit");
     doc1.root.body = .{ .decoded = "hello \x80 world" };
@@ -880,7 +878,7 @@ test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_
     try std.testing.expectEqual(@as(usize, 0), sink1.items().len);
 
     // 2. Explicit line_ending = .lf overrides cached CRLF spans
-    const doc2 = try doclib.Document.create(null, .leaf);
+    const doc2 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc2.destroy();
     const raw_source = "Subject: Hi\r\n\r\n";
     doc2.source = raw_source;
@@ -903,7 +901,7 @@ test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_
 test "Serializer handles deep nested multiparts (depth=64) without exponential or factorial blowup" {
     const Helper = struct {
         fn buildNested(depth: usize, explicit_boundaries: bool) !*doclib.Document {
-            const doc = try doclib.Document.create(null, .multipart);
+            const doc = try doclib.Document.create(std.testing.allocator, .multipart);
             errdefer doc.destroy();
 
             var cur = doc.root;
@@ -954,7 +952,7 @@ test "Serializer preserves multipart closing and empty preamble EOLs after edits
         "hello\r\n" ++
         "--b--\r\n";
 
-    const doc = try parserlib.parse(raw, .{}, false, null);
+    const doc = try parserlib.parse(raw, .{}, false, std.testing.allocator);
     defer doc.destroy();
 
     const child = doc.root.children.items[0];
@@ -981,7 +979,7 @@ test "Serializer preserves multipart closing and empty preamble EOLs after edits
 
 test "Serializer applies line_ending = .lf to encoded base64 and quoted-printable bodies" {
     // 1. Base64 > 57 bytes wraps with LF only and decodes identically
-    const doc_b64 = try doclib.Document.create(null, .leaf);
+    const doc_b64 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc_b64.destroy();
     const raw_b64: [100]u8 = @splat('A');
     try doc_b64.root.setBodyDecoded(&raw_b64, .cte_base64);
@@ -1001,7 +999,7 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     try std.testing.expectEqualSlices(u8, &raw_b64, dec_b64.items());
 
     // 2. Quoted-printable (>76 chars + embedded CRLF) wraps with LF only and decodes identically
-    const doc_qp = try doclib.Document.create(null, .leaf);
+    const doc_qp = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc_qp.destroy();
     var raw_qp_buf: [80 + 13]u8 = undefined;
     @memset(raw_qp_buf[0..80], 'a');
@@ -1026,7 +1024,7 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
 
 test "Serializer composite CTE rules match validator for message/global and message/rfc822" {
     // 1. message/global allows base64 even on a .message part (RFC 6532 Section 3.5)
-    const doc_global = try doclib.Document.create(null, .message);
+    const doc_global = try doclib.Document.create(std.testing.allocator, .message);
     defer doc_global.destroy();
     try doc_global.root.addHeader("Content-Type", "message/global");
     try doc_global.root.addHeader("Content-Transfer-Encoding", "base64");
@@ -1034,7 +1032,7 @@ test "Serializer composite CTE rules match validator for message/global and mess
     try Serializer.writeDoc(doc_global, .{}, &nw1);
 
     // 2. message/rfc822 leaf with base64 is rejected with EncodingViolation (RFC 2045 Section 6.4)
-    const doc_rfc822 = try doclib.Document.create(null, .leaf);
+    const doc_rfc822 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc_rfc822.destroy();
     try doc_rfc822.root.addHeader("Content-Type", "message/rfc822");
     try doc_rfc822.root.setBodyRaw("YWJj", .cte_base64);
@@ -1042,44 +1040,50 @@ test "Serializer composite CTE rules match validator for message/global and mess
     try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_rfc822, .{}, &nw2));
 }
 
-test "Serializer BoundaryMap spillover uses document custom allocator" {
-    const MockAlloc = struct {
+test "Serializer BoundaryMap spillover uses document allocator" {
+    const CountingAlloc = struct {
         backing: std.mem.Allocator,
         allocs: usize = 0,
         frees: usize = 0,
 
-        const Meta = struct { total: usize };
-
-        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const total = @sizeOf(Meta) + size;
-            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch return null;
-            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
-            meta.total = total;
-            self.allocs += 1;
-            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
         }
 
-        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const p: [*]u8 = @ptrCast(ptr orelse return);
-            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
-            const meta: *const Meta = @ptrCast(base);
-            self.backing.free(base[0..meta.total]);
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.allocs += 1;
+            return res;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
             self.frees += 1;
         }
     };
 
-    var mock: MockAlloc = .{ .backing = std.testing.allocator };
-    const custom: abi_types.PantoAllocator = .{
-        .struct_size = @sizeOf(abi_types.PantoAllocator),
-        .ctx = &mock,
-        .alloc = &MockAlloc.allocCb,
-        .realloc = null,
-        .free = &MockAlloc.freeCb,
-    };
-
-    const doc = try doclib.Document.create(&custom, .multipart);
+    var mock: CountingAlloc = .{ .backing = std.testing.allocator };
+    const doc = try doclib.Document.create(mock.allocator(), .multipart);
     defer doc.destroy();
 
     // 40 child multiparts (> 32 inline BoundaryMap capacity) triggers heap spillover.
