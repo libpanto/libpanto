@@ -14,7 +14,6 @@
 const std = @import("std");
 const doclib = @import("doc.zig");
 const headerslib = @import("headers.zig");
-const writerlib = @import("writer.zig");
 const abi_types = @import("abi_types.zig");
 const ctelib = @import("cte.zig");
 
@@ -108,7 +107,7 @@ pub const Serializer = struct {
     /// Serializes `doc` starting from `doc.root` into `w`.
     /// Runs pre-flight validation first so non-I/O errors write 0 bytes; partial
     /// output can only occur if `w` itself fails with `WriteFailed` mid-stream.
-    pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *writerlib.Writer) Error!void {
+    pub fn writeDoc(doc: *const doclib.Document, opts: Options, w: *std.Io.Writer) Error!void {
         var bmap = BoundaryMap{ .allocator = doc.backing };
         defer bmap.deinit();
         try validatePart(doc.root, opts, true, &bmap);
@@ -118,7 +117,7 @@ pub const Serializer = struct {
     /// Serializes a single `part` subtree into `w` with the same pre-flight
     /// 0-bytes-on-error guarantee as `writeDoc()`. `is_root` controls whether
     /// `opts.ensure_mime_version` injects `MIME-Version: 1.0`.
-    pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *writerlib.Writer) Error!void {
+    pub fn writePart(part: *const doclib.Part, opts: Options, is_root: bool, w: *std.Io.Writer) Error!void {
         var bmap = BoundaryMap{ .allocator = part.doc.backing };
         defer bmap.deinit();
         try validatePart(part, opts, is_root, &bmap);
@@ -153,8 +152,8 @@ pub const Serializer = struct {
                 switch (part.body) {
                     .empty, .raw => {},
                     .decoded => |bytes| {
-                        var nw = writerlib.Writer.nullWriter();
-                        try ctelib.encode(part.cte(), bytes, &nw);
+                        var discarding: std.Io.Writer.Discarding = .init(&.{});
+                        try ctelib.encode(part.cte(), bytes, &discarding.writer);
                     },
                 }
             },
@@ -226,7 +225,7 @@ pub const Serializer = struct {
         opts: Options,
         is_root: bool,
         bmap: ?*const BoundaryMap,
-        w: *writerlib.Writer,
+        w: *std.Io.Writer,
     ) Error!void {
         if (part.destroyed) {
             return Error.InvalidState;
@@ -312,7 +311,7 @@ pub const Serializer = struct {
         resolved_boundary: []const u8,
         opts: Options,
         is_root: bool,
-        w: *writerlib.Writer,
+        w: *std.Io.Writer,
     ) Error!void {
         if (canUseHeaderBlockFastPath(part, resolved_boundary, opts, is_root)) {
             return w.writeAll(part.doc.source[part.header_span.offset..][0..part.header_span.len]);
@@ -418,8 +417,7 @@ pub const Serializer = struct {
             // Reset tail between preamble/children so bytes at the end of one
             // section plus the start of the next cannot trigger a false match.
             scanner.resetTail();
-            var w = writerlib.Writer.init(scanner.pantoWriter()) catch return Error.InvalidState;
-            try writePartInner(child, opts, false, bmap, &w);
+            try writePartInner(child, opts, false, bmap, &scanner.interface);
             if (scanner.found) {
                 return true;
             }
@@ -464,7 +462,7 @@ pub const Serializer = struct {
         boundary: []const u8,
         opts: Options,
         source: []const u8,
-        w: *writerlib.Writer,
+        w: *std.Io.Writer,
     ) Error!void {
         const existing = findBoundaryParam(h.raw_value);
         if (existing) |match| {
@@ -534,6 +532,10 @@ const ContainsScanner = struct {
     tail: [72]u8 = @splat(0),
     tail_len: usize = 0,
     found: bool = false,
+    interface: std.Io.Writer = .{
+        .vtable = &.{ .drain = drain },
+        .buffer = &.{},
+    },
 
     fn resetTail(self: *@This()) void {
         self.tail_len = 0;
@@ -583,20 +585,19 @@ const ContainsScanner = struct {
         }
     }
 
-    fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) abi_types.PantoStatus {
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        if (len > 0) {
-            self.feed(data.?[0..len]);
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *@This() = @fieldParentPtr("interface", io_w);
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.feed(slice);
+            total += slice.len;
         }
-        return .ok;
-    }
-
-    fn pantoWriter(self: *@This()) abi_types.PantoWriter {
-        return .{
-            .struct_size = @sizeOf(abi_types.PantoWriter),
-            .ctx = self,
-            .write = &writeCb,
-        };
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            self.feed(pattern);
+            total += pattern.len;
+        }
+        return total;
     }
 };
 
@@ -608,30 +609,28 @@ test "Serializer writes leaf parts with CTE encoding, line endings, and ensure_m
     try doc.root.setBodyDecoded("foobar", .cte_base64);
 
     // Default CRLF + ensure_mime_version
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try Serializer.writeDoc(doc, .{ .ensure_mime_version = true }, &w1);
+    try Serializer.writeDoc(doc, .{ .ensure_mime_version = true }, &sink1.writer);
     try std.testing.expectEqualStrings(
         "Content-Type: text/plain; charset=utf-8\r\n" ++
             "Content-Transfer-Encoding: base64\r\n" ++
             "MIME-Version: 1.0\r\n" ++
             "\r\n" ++
             "Zm9vYmFy",
-        sink1.items(),
+        sink1.written(),
     );
 
     // LF line ending without ensure_mime_version
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try Serializer.writeDoc(doc, .{ .line_ending = .lf }, &w2);
+    try Serializer.writeDoc(doc, .{ .line_ending = .lf }, &sink2.writer);
     try std.testing.expectEqualStrings(
         "Content-Type: text/plain; charset=utf-8\n" ++
             "Content-Transfer-Encoding: base64\n" ++
             "\n" ++
             "Zm9vYmFy",
-        sink2.items(),
+        sink2.written(),
     );
 }
 
@@ -646,10 +645,9 @@ test "Serializer writes encapsulated message/rfc822 parts" {
     try inner.setBodyRaw("hello inner", .cte_7bit);
     try doc.root.insertChild(0, inner);
 
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try Serializer.writeDoc(doc, .{}, &w);
+    try Serializer.writeDoc(doc, .{}, &sink.writer);
     try std.testing.expectEqualStrings(
         "Content-Type: message/rfc822\r\n" ++
             "\r\n" ++
@@ -657,7 +655,7 @@ test "Serializer writes encapsulated message/rfc822 parts" {
             "Content-Transfer-Encoding: 7bit\r\n" ++
             "\r\n" ++
             "hello inner",
-        sink.items(),
+        sink.written(),
     );
 }
 
@@ -680,26 +678,23 @@ test "Serializer lossless span fast paths vs canonicalize" {
     doc.root.body_dirty = false;
 
     // Clean whole-part fast path emits source verbatim
-    var sink_clean = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_clean: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_clean.deinit();
-    var w_clean = sink_clean.writer();
-    try Serializer.writeDoc(doc, .{}, &w_clean);
-    try std.testing.expectEqualStrings(raw_source, sink_clean.items());
+    try Serializer.writeDoc(doc, .{}, &sink_clean.writer);
+    try std.testing.expectEqualStrings(raw_source, sink_clean.written());
 
     // Mutate headers only -> preserves clean header span + clean body span verbatim
     try doc.root.addHeader("X-Added", "1");
-    var sink_hdr = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_hdr: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_hdr.deinit();
-    var w_hdr = sink_hdr.writer();
-    try Serializer.writeDoc(doc, .{}, &w_hdr);
-    try std.testing.expectEqualStrings("x-custom:   verbatim\r\nX-Added: 1\r\n\r\nRAW_BODY", sink_hdr.items());
+    try Serializer.writeDoc(doc, .{}, &sink_hdr.writer);
+    try std.testing.expectEqualStrings("x-custom:   verbatim\r\nX-Added: 1\r\n\r\nRAW_BODY", sink_hdr.written());
 
     // Canonicalize ignores cached spans and formats cleanly
-    var sink_canon = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_canon: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_canon.deinit();
-    var w_canon = sink_canon.writer();
-    try Serializer.writeDoc(doc, .{ .canonicalize = true }, &w_canon);
-    try std.testing.expectEqualStrings("x-custom: verbatim\r\nX-Added: 1\r\n\r\nRAW_BODY", sink_canon.items());
+    try Serializer.writeDoc(doc, .{ .canonicalize = true }, &sink_canon.writer);
+    try std.testing.expectEqualStrings("x-custom: verbatim\r\nX-Added: 1\r\n\r\nRAW_BODY", sink_canon.written());
 }
 
 test "Serializer writes multipart with explicit boundary, preamble, epilogue, and nested children" {
@@ -721,10 +716,9 @@ test "Serializer writes multipart with explicit boundary, preamble, epilogue, an
     try p2.setBodyDecoded("abc", .cte_base64);
     try doc.root.insertChild(1, p2);
 
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try Serializer.writeDoc(doc, .{ .ensure_mime_version = true }, &w);
+    try Serializer.writeDoc(doc, .{ .ensure_mime_version = true }, &sink.writer);
     try std.testing.expectEqualStrings(
         "Content-Type: multipart/related; type=\"text/html\"; boundary=\"b123\"\r\n" ++
             "MIME-Version: 1.0\r\n" ++
@@ -742,7 +736,7 @@ test "Serializer writes multipart with explicit boundary, preamble, epilogue, an
             "YWJj\r\n" ++
             "--b123--\r\n" ++
             "Epilogue text\r\n",
-        sink.items(),
+        sink.written(),
     );
 }
 
@@ -758,28 +752,25 @@ test "Serializer detects boundary collision, auto-regenerates when enabled, and 
     try doc.root.insertChild(0, child);
 
     // Without regenerate_colliding_boundary -> fails pre-flight with 0 bytes written
-    var sink_fail = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_fail: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_fail.deinit();
-    var w_fail = sink_fail.writer();
-    try std.testing.expectError(Error.BoundaryCollision, Serializer.writeDoc(doc, .{}, &w_fail));
-    try std.testing.expectEqual(@as(usize, 0), sink_fail.items().len);
+    try std.testing.expectError(Error.BoundaryCollision, Serializer.writeDoc(doc, .{}, &sink_fail.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink_fail.written().len);
 
     // With regenerate_colliding_boundary -> picks fresh boundary and updates Content-Type on the fly
-    var sink_regen = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_regen: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_regen.deinit();
-    var w_regen = sink_regen.writer();
-    try Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &w_regen);
-    try std.testing.expect(std.mem.indexOf(u8, sink_regen.items(), "boundary=\"----=_Part_00000001\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sink_regen.items(), "boundary=\"collide\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, sink_regen.items(), "----=_Part_00000001--") != null);
+    try Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &sink_regen.writer);
+    try std.testing.expect(std.mem.indexOf(u8, sink_regen.written(), "boundary=\"----=_Part_00000001\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink_regen.written(), "boundary=\"collide\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sink_regen.written(), "----=_Part_00000001--") != null);
 
     // Illegal composite CTE (base64 on multipart) fails pre-flight with 0 bytes written
     try doc.root.setHeader("Content-Transfer-Encoding", "base64");
-    var sink_cte = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_cte: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_cte.deinit();
-    var w_cte = sink_cte.writer();
-    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &w_cte));
-    try std.testing.expectEqual(@as(usize, 0), sink_cte.items().len);
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .regenerate_colliding_boundary = true }, &sink_cte.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink_cte.written().len);
 }
 
 test "Serializer auto-generates distinct boundaries for nested multiparts" {
@@ -796,12 +787,11 @@ test "Serializer auto-generates distinct boundaries for nested multiparts" {
 
     try doc.root.insertChild(0, inner);
 
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try Serializer.writeDoc(doc, .{}, &w);
+    try Serializer.writeDoc(doc, .{}, &sink.writer);
 
-    const out = sink.items();
+    const out = sink.written();
     // Inner picks 00000001; outer detects it in inner's output and bumps to 00000002
     try std.testing.expect(std.mem.indexOf(u8, out, "Content-Type: multipart/mixed; boundary=\"----=_Part_00000002\"\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Content-Type: multipart/alternative; boundary=\"----=_Part_00000001\"\r\n") != null);
@@ -824,11 +814,10 @@ test "Serializer detects cross-chunk and preamble boundary collisions" {
     try doc.root.setBoundary("prehit");
     try doc.root.setPreamble("oops --prehit in preamble");
 
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try std.testing.expectError(Error.BoundaryCollision, Serializer.writeDoc(doc, .{}, &w));
-    try std.testing.expectEqual(@as(usize, 0), sink.items().len);
+    try std.testing.expectError(Error.BoundaryCollision, Serializer.writeDoc(doc, .{}, &sink.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink.written().len);
 }
 
 test "Serializer Content-Type boundary parameter edge cases" {
@@ -839,28 +828,26 @@ test "Serializer Content-Type boundary parameter edge cases" {
     try doc.root.addHeader("Content-Type", "multipart/related; type=\"a; boundary=fake\"; BOUNDARY=old_unquoted; charset=utf-8");
     try doc.root.setBoundary("new_b");
 
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try Serializer.writeDoc(doc, .{}, &w1);
+    try Serializer.writeDoc(doc, .{}, &sink1.writer);
     try std.testing.expectEqualStrings(
         "Content-Type: multipart/related; type=\"a; boundary=fake\"; boundary=\"new_b\"; charset=utf-8\r\n" ++
             "\r\n" ++
             "--new_b--",
-        sink1.items(),
+        sink1.written(),
     );
 
     // Trailing semicolon does not produce double ';;'
     try doc.root.setHeader("Content-Type", "multipart/mixed; ");
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try Serializer.writeDoc(doc, .{}, &w2);
+    try Serializer.writeDoc(doc, .{}, &sink2.writer);
     try std.testing.expectEqualStrings(
         "Content-Type: multipart/mixed; boundary=\"new_b\"\r\n" ++
             "\r\n" ++
             "--new_b--",
-        sink2.items(),
+        sink2.written(),
     );
 }
 
@@ -871,11 +858,10 @@ test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_
     try doc1.root.addHeader("Subject", "Bad7Bit");
     doc1.root.body = .{ .decoded = "hello \x80 world" };
 
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc1, .{}, &w1));
-    try std.testing.expectEqual(@as(usize, 0), sink1.items().len);
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc1, .{}, &sink1.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink1.written().len);
 
     // 2. Explicit line_ending = .lf overrides cached CRLF spans
     const doc2 = try doclib.Document.create(std.testing.allocator, .leaf);
@@ -891,11 +877,10 @@ test "Serializer validates leaf decoded CTE pre-flight and honors explicit line_
     doc2.root.headers_dirty = false;
     doc2.root.body_dirty = false;
 
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try Serializer.writeDoc(doc2, .{ .line_ending = .lf }, &w2);
-    try std.testing.expectEqualStrings("Subject: Hi\n\n", sink2.items());
+    try Serializer.writeDoc(doc2, .{ .line_ending = .lf }, &sink2.writer);
+    try std.testing.expectEqualStrings("Subject: Hi\n\n", sink2.written());
 }
 
 test "Serializer handles deep nested multiparts (depth=64) without exponential or factorial blowup" {
@@ -930,13 +915,13 @@ test "Serializer handles deep nested multiparts (depth=64) without exponential o
     // Depth 64 exercises both the 32-entry inline BoundaryMap and heap hash-map spillover.
     const doc_exp = try Helper.buildNested(64, true);
     defer doc_exp.destroy();
-    var w_exp = writerlib.Writer.nullWriter();
-    try Serializer.writeDoc(doc_exp, .{ .canonicalize = true }, &w_exp);
+    var disc_exp: std.Io.Writer.Discarding = .init(&.{});
+    try Serializer.writeDoc(doc_exp, .{ .canonicalize = true }, &disc_exp.writer);
 
     const doc_auto = try Helper.buildNested(64, false);
     defer doc_auto.destroy();
-    var w_auto = writerlib.Writer.nullWriter();
-    try Serializer.writeDoc(doc_auto, .{}, &w_auto);
+    var disc_auto: std.Io.Writer.Discarding = .init(&.{});
+    try Serializer.writeDoc(doc_auto, .{}, &disc_auto.writer);
 }
 
 test "Serializer preserves multipart closing and empty preamble EOLs after edits" {
@@ -958,10 +943,9 @@ test "Serializer preserves multipart closing and empty preamble EOLs after edits
     const child = doc.root.children.items[0];
     try child.addHeader("X-Edit", "1");
 
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try Serializer.writeDoc(doc, .{}, &w);
+    try Serializer.writeDoc(doc, .{}, &sink.writer);
 
     try std.testing.expectEqualStrings(
         "Content-Type: multipart/mixed; boundary=b\r\n" ++
@@ -973,7 +957,7 @@ test "Serializer preserves multipart closing and empty preamble EOLs after edits
             "\r\n" ++
             "hello\r\n" ++
             "--b--\r\n",
-        sink.items(),
+        sink.written(),
     );
 }
 
@@ -984,19 +968,17 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     const raw_b64: [100]u8 = @splat('A');
     try doc_b64.root.setBodyDecoded(&raw_b64, .cte_base64);
 
-    var sink_b64 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_b64: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_b64.deinit();
-    var w_b64 = sink_b64.writer();
-    try Serializer.writeDoc(doc_b64, .{ .line_ending = .lf }, &w_b64);
-    try std.testing.expect(std.mem.indexOfScalar(u8, sink_b64.items(), '\r') == null);
+    try Serializer.writeDoc(doc_b64, .{ .line_ending = .lf }, &sink_b64.writer);
+    try std.testing.expect(std.mem.indexOfScalar(u8, sink_b64.written(), '\r') == null);
 
-    const sep_b64 = std.mem.indexOf(u8, sink_b64.items(), "\n\n").?;
-    const body_b64 = sink_b64.items()[sep_b64 + 2 ..];
-    var dec_b64 = writerlib.ByteCollector.init(std.testing.allocator);
+    const sep_b64 = std.mem.indexOf(u8, sink_b64.written(), "\n\n").?;
+    const body_b64 = sink_b64.written()[sep_b64 + 2 ..];
+    var dec_b64: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_b64.deinit();
-    var dw_b64 = dec_b64.writer();
-    try ctelib.decode(.cte_base64, body_b64, &dw_b64);
-    try std.testing.expectEqualSlices(u8, &raw_b64, dec_b64.items());
+    try ctelib.decode(.cte_base64, body_b64, &dec_b64.writer);
+    try std.testing.expectEqualSlices(u8, &raw_b64, dec_b64.written());
 
     // 2. Quoted-printable (>76 chars + embedded CRLF) wraps with LF only and decodes identically
     const doc_qp = try doclib.Document.create(std.testing.allocator, .leaf);
@@ -1007,19 +989,17 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     const raw_qp: []const u8 = &raw_qp_buf;
     try doc_qp.root.setBodyDecoded(raw_qp, .cte_quoted_printable);
 
-    var sink_qp = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink_qp: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_qp.deinit();
-    var w_qp = sink_qp.writer();
-    try Serializer.writeDoc(doc_qp, .{ .line_ending = .lf }, &w_qp);
-    try std.testing.expect(std.mem.indexOfScalar(u8, sink_qp.items(), '\r') == null);
+    try Serializer.writeDoc(doc_qp, .{ .line_ending = .lf }, &sink_qp.writer);
+    try std.testing.expect(std.mem.indexOfScalar(u8, sink_qp.written(), '\r') == null);
 
-    const sep_qp = std.mem.indexOf(u8, sink_qp.items(), "\n\n").?;
-    const body_qp = sink_qp.items()[sep_qp + 2 ..];
-    var dec_qp = writerlib.ByteCollector.init(std.testing.allocator);
+    const sep_qp = std.mem.indexOf(u8, sink_qp.written(), "\n\n").?;
+    const body_qp = sink_qp.written()[sep_qp + 2 ..];
+    var dec_qp: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_qp.deinit();
-    var dw_qp = dec_qp.writer();
-    try ctelib.decode(.cte_quoted_printable, body_qp, &dw_qp);
-    try std.testing.expectEqualStrings(raw_qp, dec_qp.items());
+    try ctelib.decode(.cte_quoted_printable, body_qp, &dec_qp.writer);
+    try std.testing.expectEqualStrings(raw_qp, dec_qp.written());
 }
 
 test "Serializer composite CTE rules match validator for message/global and message/rfc822" {
@@ -1028,16 +1008,16 @@ test "Serializer composite CTE rules match validator for message/global and mess
     defer doc_global.destroy();
     try doc_global.root.addHeader("Content-Type", "message/global");
     try doc_global.root.addHeader("Content-Transfer-Encoding", "base64");
-    var nw1 = writerlib.Writer.nullWriter();
-    try Serializer.writeDoc(doc_global, .{}, &nw1);
+    var disc1: std.Io.Writer.Discarding = .init(&.{});
+    try Serializer.writeDoc(doc_global, .{}, &disc1.writer);
 
     // 2. message/rfc822 leaf with base64 is rejected with EncodingViolation (RFC 2045 Section 6.4)
     const doc_rfc822 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc_rfc822.destroy();
     try doc_rfc822.root.addHeader("Content-Type", "message/rfc822");
     try doc_rfc822.root.setBodyRaw("YWJj", .cte_base64);
-    var nw2 = writerlib.Writer.nullWriter();
-    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_rfc822, .{}, &nw2));
+    var disc2: std.Io.Writer.Discarding = .init(&.{});
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_rfc822, .{}, &disc2.writer));
 }
 
 test "Serializer BoundaryMap spillover uses document allocator" {
@@ -1094,8 +1074,8 @@ test "Serializer BoundaryMap spillover uses document allocator" {
 
     const allocs_before = mock.allocs;
     const frees_before = mock.frees;
-    var nw = writerlib.Writer.nullWriter();
-    try Serializer.writeDoc(doc, .{}, &nw);
+    var discarding: std.Io.Writer.Discarding = .init(&.{});
+    try Serializer.writeDoc(doc, .{}, &discarding.writer);
 
     try std.testing.expect(mock.allocs > allocs_before);
     try std.testing.expectEqual(mock.allocs - allocs_before, mock.frees - frees_before);

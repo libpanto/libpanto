@@ -172,9 +172,8 @@ fn cteTransformToWriter(is_encode: bool, cte: PantoCTE, input: PantoSlice, write
         error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
-
     const s = input.toSlice() orelse return setError(err, PantoStatus.err_invalid_arg, "input slice pointer cannot be null");
-    const res = if (is_encode) ctelib.encode(cte, s, &w) else ctelib.decode(cte, s, &w);
+    const res = if (is_encode) ctelib.encode(cte, s, &w.interface) else ctelib.decode(cte, s, &w.interface);
 
     if (res) |_| {
         return PantoStatus.ok;
@@ -993,7 +992,7 @@ export fn panto_part_decode_body_to_writer(
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
 
-    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w) catch |e| {
+    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w.interface) catch |e| {
         if (e == error.WriteFailed) {
             return setError(err, w.last_status, "write callback failed");
         }
@@ -1029,18 +1028,17 @@ export fn panto_part_decode_body_to_bytes(
     defer backing.deinit();
     const scratch_alloc = backing.allocator();
 
-    var collect = writerlib.ByteCollector.init(scratch_alloc);
+    var collect: std.Io.Writer.Allocating = .init(scratch_alloc);
     defer collect.deinit();
-    var w = collect.writer();
 
-    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w) catch |e| {
+    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&collect.writer) catch |e| {
         if (e == error.WriteFailed) {
-            return setError(err, w.last_status, "out of memory while decoding body");
+            return setError(err, .err_oom, "out of memory while decoding body");
         }
         return mapDocError(err, e);
     };
 
-    out.* = allocOwnedBytes(&backing, collect.items()) catch {
+    out.* = allocOwnedBytes(&backing, collect.written()) catch {
         return setError(err, .err_oom, "out of memory");
     };
 
@@ -1116,8 +1114,8 @@ export fn panto_doc_write(
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
 
-    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w) catch |e| {
-        return mapSerializerError(err, e, &w);
+    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w.interface) catch |e| {
+        return mapSerializerError(err, e, w.last_status);
     };
     return .ok;
 }
@@ -1153,15 +1151,14 @@ export fn panto_doc_write_to_bytes(
     defer backing.deinit();
     const scratch_alloc = backing.allocator();
 
-    var collect = writerlib.ByteCollector.init(scratch_alloc);
+    var collect: std.Io.Writer.Allocating = .init(scratch_alloc);
     defer collect.deinit();
-    var w = collect.writer();
 
-    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w) catch |e| {
-        return mapSerializerError(err, e, &w);
+    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &collect.writer) catch |e| {
+        return mapSerializerError(err, e, .err_oom);
     };
 
-    out.* = allocOwnedBytes(&backing, collect.items()) catch {
+    out.* = allocOwnedBytes(&backing, collect.written()) catch {
         return setError(err, .err_oom, "out of memory");
     };
 
@@ -1190,8 +1187,8 @@ export fn panto_part_write(
     };
 
     const p = doclib.Part.fromOpaqueConst(p_raw);
-    serializerlib.Serializer.writePart(p, write_opts, p == p.doc.root, &w) catch |e| {
-        return mapSerializerError(err, e, &w);
+    serializerlib.Serializer.writePart(p, write_opts, p == p.doc.root, &w.interface) catch |e| {
+        return mapSerializerError(err, e, w.last_status);
     };
     return .ok;
 }
@@ -1222,9 +1219,9 @@ fn parseWriteOptions(opts: ?*const PantoWriteOptions) error{ AbiMismatch, Invali
     };
 }
 
-fn mapSerializerError(err: ?*PantoError, e: serializerlib.Error, w: *const writerlib.Writer) PantoStatus {
+fn mapSerializerError(err: ?*PantoError, e: serializerlib.Error, write_status: PantoStatus) PantoStatus {
     return switch (e) {
-        error.WriteFailed => setError(err, w.last_status, "write callback failed"),
+        error.WriteFailed => setError(err, write_status, "write callback failed"),
         error.BoundaryCollision => setError(err, .err_boundary_collision, "multipart boundary collision"),
         error.EncodingViolation => setError(err, .err_encoding_violation, "Content-Transfer-Encoding violation"),
         error.UnsupportedEncoding => setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding"),
