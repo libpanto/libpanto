@@ -10,7 +10,6 @@ const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
 const headerlib = @import("headers.zig");
 const serializerlib = @import("serializer.zig");
-const writerlib = @import("writer.zig");
 
 /// Summary returned by `validateDoc()`.
 /// `status` is the first `.err`-severity status encountered (or `.ok` if only
@@ -229,16 +228,17 @@ const Validator = struct {
     }
 
     fn validateLeafBody(self: *Validator, part: *const doclib.Part, cte: abi_types.PantoCTE) void {
-        // Discard output via nullWriter() so Base64/QP decoding and .decoded
+        // Discard output so Base64/QP decoding and .decoded
         // encoding can be validated in one pass with zero output allocation.
-        var nw = writerlib.Writer.nullWriter();
+        var discarding: std.Io.Writer.Discarding = .init(&.{});
+        const nw = &discarding.writer;
 
         switch (part.body) {
             .empty => {},
             .raw => |bytes| {
                 switch (cte) {
                     .cte_base64 => {
-                        ctelib.decode(.cte_base64, bytes, &nw) catch {
+                        ctelib.decode(.cte_base64, bytes, nw) catch {
                             self.emit(
                                 .invalid_base64,
                                 .err,
@@ -250,7 +250,7 @@ const Validator = struct {
                         };
                     },
                     .cte_quoted_printable => {
-                        ctelib.decode(.cte_quoted_printable, bytes, &nw) catch {
+                        ctelib.decode(.cte_quoted_printable, bytes, nw) catch {
                             self.emit(
                                 .invalid_quoted_printable,
                                 .err,
@@ -284,7 +284,7 @@ const Validator = struct {
                         self.emitTextCteViolation(part, v, is_7bit);
                     }
                 } else {
-                    ctelib.encode(cte, bytes, &nw) catch {
+                    ctelib.encode(cte, bytes, nw) catch {
                         self.emit(
                             .none,
                             .err,

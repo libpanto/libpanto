@@ -14,7 +14,6 @@ const abi_types = @import("abi_types.zig");
 const std = @import("std");
 const headers = @import("headers.zig");
 const ctelib = @import("cte.zig");
-const writerlib = @import("writer.zig");
 
 pub const Error = error{
     AbiMismatch,
@@ -655,7 +654,7 @@ pub const Part = struct {
         self.markDirty();
     }
 
-    pub fn decodeBodyToWriter(self: *const Part, w: *writerlib.Writer) Error!void {
+    pub fn decodeBodyToWriter(self: *const Part, w: *std.Io.Writer) Error!void {
         if (self.kind != .leaf or self.destroyed) {
             return Error.InvalidState;
         }
@@ -968,22 +967,20 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectEqualStrings("base64", leaf.cteRaw());
     try std.testing.expectEqualStrings("", leaf.bodyRaw()); // decoded body is not raw-resident
 
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try leaf.decodeBodyToWriter(&w1);
-    try std.testing.expectEqualSlices(u8, bin_payload, sink1.items());
+    try leaf.decodeBodyToWriter(&sink1.writer);
+    try std.testing.expectEqualSlices(u8, bin_payload, sink1.written());
 
     // setBodyRaw stores pre-encoded base64 and decodeBodyToWriter decodes it
     try leaf.setBodyRaw("Zm9v\r\nYmFy", .cte_base64);
     try std.testing.expectEqualStrings("Zm9v\r\nYmFy", leaf.bodyRaw());
     try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, leaf.cte());
 
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try leaf.decodeBodyToWriter(&w2);
-    try std.testing.expectEqualStrings("foobar", sink2.items());
+    try leaf.decodeBodyToWriter(&sink2.writer);
+    try std.testing.expectEqualStrings("foobar", sink2.written());
 
     // Custom/unknown CTE preserves raw bytes and decodeBodyToWriter returns UnsupportedEncoding
     try leaf.setHeader("Content-Transfer-Encoding", "x-custom-cte");
@@ -992,11 +989,11 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectEqualStrings("x-custom-cte", leaf.cteRaw());
     try std.testing.expectEqualStrings("custom-bytes", leaf.bodyRaw());
 
-    var nw = writerlib.Writer.nullWriter();
-    try std.testing.expectError(Error.UnsupportedEncoding, leaf.decodeBodyToWriter(&nw));
+    var discarding: std.Io.Writer.Discarding = .init(&.{});
+    try std.testing.expectError(Error.UnsupportedEncoding, leaf.decodeBodyToWriter(&discarding.writer));
 
     // Non-leaf rejects body setters & decoder
     try std.testing.expectError(Error.InvalidState, doc.root.setBodyDecoded("x", .cte_7bit));
     try std.testing.expectError(Error.InvalidState, doc.root.setBodyRaw("x", .cte_7bit));
-    try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&nw));
+    try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&discarding.writer));
 }

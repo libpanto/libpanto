@@ -673,7 +673,6 @@ pub const Parser = struct {
 
 test "Parser parses leaf message with lossless round-trip and surgical edit" {
     const serializerlib = @import("serializer.zig");
-    const writerlib = @import("writer.zig");
 
     const raw =
         "x-custom:   verbatim\r\n" ++
@@ -696,18 +695,16 @@ test "Parser parses leaf message with lossless round-trip and surgical edit" {
     try std.testing.expect(!doc.root.dirty);
 
     // 1. Byte-for-byte lossless round-trip
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w1);
-    try std.testing.expectEqualStrings(raw, sink1.items());
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink1.writer);
+    try std.testing.expectEqualStrings(raw, sink1.written());
 
     // 2. Surgical edit: adding a header preserves original header spacing, folding, and body verbatim
     try doc.root.addHeader("X-Added", "1");
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w2);
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink2.writer);
     try std.testing.expectEqualStrings(
         "x-custom:   verbatim\r\n" ++
             "Subject: hello\r\n" ++
@@ -716,7 +713,7 @@ test "Parser parses leaf message with lossless round-trip and surgical edit" {
             "X-Added: 1\r\n" ++
             "\r\n" ++
             "RAW BODY\r\n",
-        sink2.items(),
+        sink2.written(),
     );
 }
 
@@ -760,7 +757,6 @@ test "Parser strict vs lenient diagnostics and DoS limits" {
 
 test "Parser parses multipart with preamble, epilogue, nested multiparts, and surgical edits" {
     const serializerlib = @import("serializer.zig");
-    const writerlib = @import("writer.zig");
 
     const raw =
         "MIME-Version: 1.0\r\n" ++
@@ -810,19 +806,17 @@ test "Parser parses multipart with preamble, epilogue, nested multiparts, and su
     try std.testing.expectEqualStrings("YWJj", att.bodyRaw());
 
     // 1. Byte-for-byte lossless round-trip
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w1);
-    try std.testing.expectEqualStrings(raw, sink1.items());
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink1.writer);
+    try std.testing.expectEqualStrings(raw, sink1.written());
 
     // 2. Surgical edit on inner plain leaf preserves sibling HTML's weird spacing & outer attachment verbatim
     try alt.children.items[0].setBodyRaw("UPDATED", .cte_7bit);
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w2);
-    const edited = sink2.items();
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink2.writer);
+    const edited = sink2.written();
     try std.testing.expect(std.mem.indexOf(u8, edited, "UPDATED") != null);
     try std.testing.expect(std.mem.indexOf(u8, edited, "x-keep:   spacing\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, edited, "YWJj") != null);
@@ -883,7 +877,6 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
 test "RFC regressions: message/global base64, comments in headers, folded NUL, and preamble blank line" {
     const serializerlib = @import("serializer.zig");
     const validatelib = @import("validate.zig");
-    const writerlib = @import("writer.zig");
 
     // 1. RFC 6532 §3.5 & §3.7: message/global with base64 CTE is valid in strict mode,
     // stays .leaf (not parsed as raw headers), and validates with zero errors.
@@ -941,11 +934,10 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
 
     // Mutate root header -> dirty serialize must still keep the blank line after "Preamble line\r\n"
     try doc_mp.root.addHeader("X-Test", "1");
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try serializerlib.Serializer.writeDoc(doc_mp, .{}, &w);
-    try std.testing.expect(std.mem.indexOf(u8, sink.items(), "Preamble line\r\n\r\n--real\r\n") != null);
+    try serializerlib.Serializer.writeDoc(doc_mp, .{}, &sink.writer);
+    try std.testing.expect(std.mem.indexOf(u8, sink.written(), "Preamble line\r\n\r\n--real\r\n") != null);
 
     // 4. RFC 2046 Section 5.1.5: multipart/digest untyped child defaults to message/rfc822
     const digest =
@@ -986,7 +978,6 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
 test "fuzz Parser, Validator, and Lossless Round-Trip" {
     const serializerlib = @import("serializer.zig");
     const validatelib = @import("validate.zig");
-    const writerlib = @import("writer.zig");
 
     const Context = struct {
         fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
@@ -1004,22 +995,21 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
 
                 _ = validatelib.validateDoc(doc, null, null);
 
-                var sink = writerlib.ByteCollector.init(std.testing.allocator);
+                var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer sink.deinit();
-                var w = sink.writer();
 
                 // Lossless write must either return an expected serializer error (e.g. illegal composite CTE)
                 // or reproduce the exact input bytes verbatim.
-                if (serializerlib.Serializer.writeDoc(doc, .{}, &w)) |_| {
-                    try std.testing.expectEqualSlices(u8, input, sink.items());
+                if (serializerlib.Serializer.writeDoc(doc, .{}, &sink.writer)) |_| {
+                    try std.testing.expectEqualSlices(u8, input, sink.written());
                 } else |_| {}
 
                 // Canonical write must never panic.
-                var nw = writerlib.Writer.nullWriter();
+                var discarding: std.Io.Writer.Discarding = .init(&.{});
                 serializerlib.Serializer.writeDoc(doc, .{
                     .canonicalize = true,
                     .regenerate_colliding_boundary = true,
-                }, &nw) catch {};
+                }, &discarding.writer) catch {};
             } else |_| {}
 
             // Strict mode must also never panic or leak.
@@ -1050,7 +1040,6 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
 test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     const serializerlib = @import("serializer.zig");
     const validatelib = @import("validate.zig");
-    const writerlib = @import("writer.zig");
 
     // 1. Duplicate Content-Type must fail in strict mode, warn in lenient mode, and fail validateDoc
     const dup_ct =
@@ -1094,18 +1083,16 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     try child.setBodyRaw("body with --collide inside", .cte_7bit);
     try doc_mp.root.insertChild(0, child);
 
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try serializerlib.Serializer.writeDoc(doc_mp, .{ .regenerate_colliding_boundary = true }, &w);
-    const out = sink.items();
+    try serializerlib.Serializer.writeDoc(doc_mp, .{ .regenerate_colliding_boundary = true }, &sink.writer);
+    const out = sink.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"----=_Part_00000001\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "boundary=\"collide\"") == null);
 }
 
 test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
     const serializerlib = @import("serializer.zig");
-    const writerlib = @import("writer.zig");
 
     // Per RFC 5322 Section 3.2.1, "abc\:def" unescapes to "abc:def", so delimiter is "--abc:def".
     const msg =
@@ -1127,16 +1114,14 @@ test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
     try std.testing.expectEqualStrings("attached payload", doc.root.children.items[0].bodyRaw());
 
     // Lossless round-trip preserves original bytes verbatim
-    var sink = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w);
-    try std.testing.expectEqualStrings(msg, sink.items());
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink.writer);
+    try std.testing.expectEqualStrings(msg, sink.written());
 }
 
 test "VULN-04: header parameter and control-byte injection on dirty/canonical serialization" {
     const serializerlib = @import("serializer.zig");
-    const writerlib = @import("writer.zig");
 
     // 1. Unquoted parameter value must stop at '"' and other tspecials (no parameter injection).
     const p = headerlib.Header.findParam("multipart/mixed; boundary=a\"; evil=\"1", "boundary").?;
@@ -1159,18 +1144,16 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
     try doc_b.root.children.items[0].setBodyRaw("updated", .cte_7bit);
 
     // Without regeneration: must fail pre-flight with InvalidSyntax and 0 bytes written.
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_b, .{}, &w1));
-    try std.testing.expectEqual(@as(usize, 0), sink1.items().len);
+    try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_b, .{}, &sink1.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink1.written().len);
 
     // With regeneration: must replace invalid boundary with a clean generated one.
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try serializerlib.Serializer.writeDoc(doc_b, .{ .regenerate_colliding_boundary = true }, &w2);
-    const out2 = sink2.items();
+    try serializerlib.Serializer.writeDoc(doc_b, .{ .regenerate_colliding_boundary = true }, &sink2.writer);
+    const out2 = sink2.written();
     try std.testing.expect(std.mem.indexOf(u8, out2, "boundary=\"----=_Part_00000001\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out2, "a\rb") == null);
 
@@ -1184,16 +1167,14 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
     const doc_ctl = try parse(ctl_msg, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_ctl.destroy();
 
-    var sink3 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink3: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink3.deinit();
-    var w3 = sink3.writer();
-    try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_ctl, .{ .canonicalize = true }, &w3));
-    try std.testing.expectEqual(@as(usize, 0), sink3.items().len);
+    try std.testing.expectError(error.InvalidSyntax, serializerlib.Serializer.writeDoc(doc_ctl, .{ .canonicalize = true }, &sink3.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink3.written().len);
 }
 
 test "Parser and Serializer handle RFC 2231 boundary*= parameter" {
     const serializerlib = @import("serializer.zig");
-    const writerlib = @import("writer.zig");
 
     const raw =
         "MIME-Version: 1.0\r\n" ++
@@ -1215,19 +1196,17 @@ test "Parser and Serializer handle RFC 2231 boundary*= parameter" {
 
     // Editing a child preserves the original boundary*= header via fast path
     try doc.root.children.items[0].addHeader("X-Edit", "1");
-    var sink1 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink1.deinit();
-    var w1 = sink1.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w1);
-    try std.testing.expect(std.mem.indexOf(u8, sink1.items(), "boundary*=\"ansi-x3.4-1968''EeQfGwPcQSOJBaQU\"") != null);
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink1.writer);
+    try std.testing.expect(std.mem.indexOf(u8, sink1.written(), "boundary*=\"ansi-x3.4-1968''EeQfGwPcQSOJBaQU\"") != null);
 
     // Changing boundary replaces boundary*= in place with boundary="new_b"
     try doc.root.setBoundary("new_b");
-    var sink2 = writerlib.ByteCollector.init(std.testing.allocator);
+    var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
-    var w2 = sink2.writer();
-    try serializerlib.Serializer.writeDoc(doc, .{}, &w2);
-    try std.testing.expect(std.mem.indexOf(u8, sink2.items(), "boundary=\"new_b\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sink2.items(), "boundary*=") == null);
-    try std.testing.expect(std.mem.indexOf(u8, sink2.items(), "--new_b--") != null);
+    try serializerlib.Serializer.writeDoc(doc, .{}, &sink2.writer);
+    try std.testing.expect(std.mem.indexOf(u8, sink2.written(), "boundary=\"new_b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink2.written(), "boundary*=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sink2.written(), "--new_b--") != null);
 }

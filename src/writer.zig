@@ -1,6 +1,6 @@
-//! Streaming writer adapters from Zig to C ABI panto_writer_t.
-//! This is the only interface for writer use in Zig. We should never bridge
-//! panto_writer_t elsewhere or use the C ABI directly.
+//! Streaming writer adapter bridging C ABI `panto_writer_t` into `std.Io.Writer`.
+//! Only `abi.zig` should import this module; core Zig code writes directly to
+//! `*std.Io.Writer`.
 
 const std = @import("std");
 const types = @import("abi_types.zig");
@@ -10,22 +10,15 @@ const InitError = error{
     InvalidArgument,
 };
 
-const WriteError = error{
-    WriteFailed,
-};
-
-// For null writer only
-fn noopWriteCallback(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) types.PantoStatus {
-    return .ok;
-}
-
-/// Non-owning adapter to C write callback.
-/// Callers must ensure `ctx` outlives the `Writer`.
+/// Non-owning `std.Io.Writer` adapter backed by a C `panto_writer_t` callback.
+/// Callers must ensure `ctx` outlives the `Writer` and must not move `Writer`
+/// in memory while `&w.interface` is in use (due to `@fieldParentPtr`).
 pub const Writer = struct {
     ctx: ?*anyopaque,
     write_fn: *const fn (ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) types.PantoStatus,
     /// Exact status returned by the most recent `write_fn` call
     last_status: types.PantoStatus,
+    interface: std.Io.Writer,
 
     pub fn init(writer: types.PantoWriter) InitError!Writer {
         if (writer.struct_size != @sizeOf(types.PantoWriter)) {
@@ -34,14 +27,18 @@ pub const Writer = struct {
 
         const write_fn = writer.write orelse return InitError.InvalidArgument;
 
-        return Writer{
+        return .{
             .ctx = writer.ctx,
             .write_fn = write_fn,
             .last_status = .ok,
+            .interface = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = &.{},
+            },
         };
     }
 
-    pub fn writeAll(self: *Writer, bytes: []const u8) WriteError!void {
+    fn writeSlice(self: *Writer, bytes: []const u8) std.Io.Writer.Error!void {
         // Never call C write_fn with len == 0 (empty Zig slice .ptr can be an unmapped sentinel).
         if (bytes.len == 0) {
             return;
@@ -50,55 +47,26 @@ pub const Writer = struct {
         const status = self.write_fn(self.ctx, bytes.ptr, bytes.len);
         self.last_status = status;
         if (status != .ok) {
-            return WriteError.WriteFailed;
+            return error.WriteFailed;
         }
     }
 
-    pub fn nullWriter() Writer {
-        return .{
-            .ctx = null,
-            .last_status = .ok,
-            .write_fn = &noopWriteCallback,
-        };
-    }
-};
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Writer = @fieldParentPtr("interface", io_w);
+        var total: usize = 0;
 
-/// Provides in-memory Writer that automatically grows memory buffer
-/// when written to it.
-pub const ByteCollector = struct {
-    alloc: std.mem.Allocator,
-    list: std.ArrayList(u8) = .empty,
-
-    pub fn init(alloc: std.mem.Allocator) ByteCollector {
-        return .{ .alloc = alloc };
-    }
-
-    pub fn deinit(self: *ByteCollector) void {
-        self.list.deinit(self.alloc);
-    }
-
-    pub fn items(self: *const ByteCollector) []const u8 {
-        return self.list.items;
-    }
-
-    /// Returned Writer stores a pointer to `self`; do not move or deinit ByteCollector while in use.
-    pub fn writer(self: *ByteCollector) Writer {
-        return .{
-            .ctx = self,
-            .write_fn = &writeCb,
-            .last_status = .ok,
-        };
-    }
-
-    fn writeCb(ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) types.PantoStatus {
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        if (len == 0) {
-            return .ok;
+        for (data[0 .. data.len - 1]) |slice| {
+            try self.writeSlice(slice);
+            total += slice.len;
         }
-        self.list.appendSlice(self.alloc, data.?[0..len]) catch {
-            return .err_oom;
-        };
-        return .ok;
+
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.writeSlice(pattern);
+            total += pattern.len;
+        }
+
+        return total;
     }
 };
 
@@ -129,10 +97,10 @@ test "Writer.init validation" {
         .ctx = null,
         .write = &noop,
     });
-    try w.writeAll("hello");
+    try w.interface.writeAll("hello");
 }
 
-test "Writer.writeAll forwards bytes and handles errors" {
+test "Writer.interface forwards bytes and handles errors" {
     const MockSink = struct {
         buf: [32]u8 = @splat(0),
         len: usize = 0,
@@ -158,30 +126,19 @@ test "Writer.writeAll forwards bytes and handles errors" {
     });
 
     // Empty slice is a no-op and does not invoke callback
-    try w.writeAll("");
+    try w.interface.writeAll("");
     try std.testing.expectEqual(@as(usize, 0), sink.calls);
 
     // Non-empty writes are forwarded in order
-    try w.writeAll("hello ");
-    try w.writeAll("panto");
+    try w.interface.writeAll("hello ");
+    try w.interface.writeAll("panto");
     try std.testing.expectEqual(@as(usize, 2), sink.calls);
     try std.testing.expectEqualStrings("hello panto", sink.buf[0..sink.len]);
 
     // Callback error maps to WriteFailed and preserves last_status
     try std.testing.expectEqual(types.PantoStatus.ok, w.last_status);
     sink.next_status = .err_io;
-    try std.testing.expectError(WriteError.WriteFailed, w.writeAll("!"));
+    try std.testing.expectError(error.WriteFailed, w.interface.writeAll("!"));
     try std.testing.expectEqual(@as(usize, 3), sink.calls);
     try std.testing.expectEqual(types.PantoStatus.err_io, w.last_status);
-}
-
-test "ByteCollector accumulates written bytes" {
-    var collector = ByteCollector.init(std.testing.allocator);
-    defer collector.deinit();
-
-    var w = collector.writer();
-    try w.writeAll("");
-    try w.writeAll("hello ");
-    try w.writeAll("panto");
-    try std.testing.expectEqualStrings("hello panto", collector.items());
 }

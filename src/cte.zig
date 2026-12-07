@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const types = @import("abi_types.zig");
-const writer = @import("writer.zig");
 
 const Error = error{
     UnsupportedEncoding,
@@ -28,7 +27,7 @@ pub const TextCteViolation = enum {
 /// fails before any bytes are written. For `base64` and `quoted-printable`,
 /// output is streamed incrementally, so partial bytes may already be written
 /// if `w` fails mid-stream.
-pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
+pub fn encode(cte: types.PantoCTE, input: []const u8, w: *std.Io.Writer) Error!void {
     return encodeWithEol(cte, input, "\r\n", w);
 }
 
@@ -36,7 +35,7 @@ pub fn encode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!v
 /// wrapping in `base64` and `quoted-printable`. When `eol` is `"\n"`, hard CRLF
 /// bytes inside `quoted-printable` input are hex-escaped (`=0D=0A`) so the
 /// encoded output stays LF-only without altering the decoded payload.
-pub fn encodeWithEol(cte: types.PantoCTE, input: []const u8, eol: []const u8, w: *writer.Writer) Error!void {
+pub fn encodeWithEol(cte: types.PantoCTE, input: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
     switch (cte) {
         .cte_auto => try encodeWithEol(selectAuto(input), input, eol, w),
         .cte_binary => try w.writeAll(input),
@@ -67,7 +66,7 @@ pub fn encodeWithEol(cte: types.PantoCTE, input: []const u8, eol: []const u8, w:
 /// `.cte_auto` is rejected with `UnsupportedEncoding`. For `base64` and
 /// `quoted-printable`, partial bytes may already be written to `w` if
 /// `InvalidSyntax` or `WriteFailed` occurs mid-stream.
-pub fn decode(cte: types.PantoCTE, input: []const u8, w: *writer.Writer) Error!void {
+pub fn decode(cte: types.PantoCTE, input: []const u8, w: *std.Io.Writer) Error!void {
     switch (cte) {
         .cte_binary => try w.writeAll(input),
         .cte_7bit => {
@@ -158,7 +157,7 @@ pub fn selectAuto(input: []const u8) types.PantoCTE {
     return .cte_base64;
 }
 
-fn encodeQuotedPrintable(input: []const u8, eol: []const u8, w: *writer.Writer) Error!void {
+fn encodeQuotedPrintable(input: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
     const hex = "0123456789ABCDEF";
     const crlf_mode = std.mem.eql(u8, eol, "\r\n");
     // Batch small 1-3 byte writes in a stack buffer to avoid crossing the C
@@ -166,7 +165,7 @@ fn encodeQuotedPrintable(input: []const u8, eol: []const u8, w: *writer.Writer) 
     const Buf = struct {
         data: [4096]u8 = undefined,
         len: usize = 0,
-        w: *writer.Writer,
+        w: *std.Io.Writer,
 
         fn append(self: *@This(), bytes: []const u8) Error!void {
             if (self.len + bytes.len > self.data.len) {
@@ -235,7 +234,7 @@ fn encodeQuotedPrintable(input: []const u8, eol: []const u8, w: *writer.Writer) 
     try out.flush();
 }
 
-fn decodeQuotedPrintable(input: []const u8, w: *writer.Writer) Error!void {
+fn decodeQuotedPrintable(input: []const u8, w: *std.Io.Writer) Error!void {
     var offset: usize = 0;
     var start: usize = 0;
 
@@ -319,7 +318,7 @@ fn hexVal(b: u8) ?u8 {
     return null;
 }
 
-fn encodeBase64(input: []const u8, eol: []const u8, w: *writer.Writer) Error!void {
+fn encodeBase64(input: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
     // base64 takes 3 bytes (24 bits) and splits them into 4 6-bit indices.
     // We need to stay under <= 78 per line including \r\n per RFC.
     // Thus, 57 bytes / 3 = 19 groups * 4 = 76. Which leaves 2 bytes for \r\n.
@@ -343,7 +342,7 @@ fn encodeBase64(input: []const u8, eol: []const u8, w: *writer.Writer) Error!voi
     }
 }
 
-fn decodeCleanChunk(chunk: []const u8, w: *writer.Writer) Error!void {
+fn decodeCleanChunk(chunk: []const u8, w: *std.Io.Writer) Error!void {
     // TODO: 4096 here must match the clean buffer size in decodeBase64.
     var out: [4096 / 4 * 3]u8 = undefined;
     const dec_len = std.base64.standard.Decoder.calcSizeForSlice(chunk) catch {
@@ -356,7 +355,7 @@ fn decodeCleanChunk(chunk: []const u8, w: *writer.Writer) Error!void {
     try w.writeAll(out[0..dec_len]);
 }
 
-fn decodeBase64(input: []const u8, w: *writer.Writer) Error!void {
+fn decodeBase64(input: []const u8, w: *std.Io.Writer) Error!void {
     // Strip whitespace (\r, \n, \t, and ' ') because std.base64 rejects it,
     // while MIME Base64 wraps lines with CRLF and real-world messages include
     // spaces/tabs. Buffer size must be a multiple of 4 so chunked decoding
@@ -438,57 +437,43 @@ pub fn findTextCteViolation(input: []const u8, max_byte: u8) ?TextCteViolation {
 test "cte binary encode and decode pass through arbitrary bytes" {
     const payload = [_]u8{ 0x00, 'h', 'e', 'l', 'l', 'o', 0xFF, 0x80, '\r', '\n' };
 
-    var enc_sink = writer.ByteCollector.init(std.testing.allocator);
+    var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer enc_sink.deinit();
-    var enc_w = enc_sink.writer();
-    try encode(.cte_binary, &payload, &enc_w);
-    try std.testing.expectEqualSlices(u8, &payload, enc_sink.items());
+    try encode(.cte_binary, &payload, &enc_sink.writer);
+    try std.testing.expectEqualSlices(u8, &payload, enc_sink.written());
 
-    var dec_sink = writer.ByteCollector.init(std.testing.allocator);
+    var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_sink.deinit();
-    var dec_w = dec_sink.writer();
-    try decode(.cte_binary, enc_sink.items(), &dec_w);
-    try std.testing.expectEqualSlices(u8, &payload, dec_sink.items());
+    try decode(.cte_binary, enc_sink.written(), &dec_sink.writer);
+    try std.testing.expectEqualSlices(u8, &payload, dec_sink.written());
 }
 
 test "cte binary handles empty input, writer errors, and unknown CTE" {
-    var sink = writer.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
 
     // Empty input succeeds with 0 bytes written
-    try encode(.cte_binary, "", &w);
-    try decode(.cte_binary, "", &w);
-    try std.testing.expectEqual(@as(usize, 0), sink.items().len);
+    try encode(.cte_binary, "", &sink.writer);
+    try decode(.cte_binary, "", &sink.writer);
+    try std.testing.expectEqual(@as(usize, 0), sink.written().len);
 
     // Unknown / unsupported CTE returns UnsupportedEncoding
     const unknown: types.PantoCTE = @fromBackingInt(@intCast(99));
-    try std.testing.expectError(Error.UnsupportedEncoding, encode(.cte_unknown, "abc", &w));
-    try std.testing.expectError(Error.UnsupportedEncoding, decode(unknown, "abc", &w));
+    try std.testing.expectError(Error.UnsupportedEncoding, encode(.cte_unknown, "abc", &sink.writer));
+    try std.testing.expectError(Error.UnsupportedEncoding, decode(unknown, "abc", &sink.writer));
 
-    // Writer callback failure propagates WriteFailed
-    const failCb = struct {
-        fn cb(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) types.PantoStatus {
-            return .err_io;
-        }
-    }.cb;
-    var fail_w = try writer.Writer.init(.{
-        .struct_size = @sizeOf(types.PantoWriter),
-        .ctx = null,
-        .write = &failCb,
-    });
+    // Writer failure propagates WriteFailed
+    var fail_w: std.Io.Writer = .failing;
     try std.testing.expectError(Error.WriteFailed, encode(.cte_binary, "abc", &fail_w));
-    try std.testing.expectEqual(types.PantoStatus.err_io, fail_w.last_status);
 }
 
 test "cte 7bit encode validates bytes, CRLF, and 998-octet line limit" {
-    var sink = writer.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
 
     // Valid 7bit ASCII with CRLF
-    try encode(.cte_7bit, "Hello, world!\r\nSecond line\r\n", &w);
-    try std.testing.expectEqualStrings("Hello, world!\r\nSecond line\r\n", sink.items());
+    try encode(.cte_7bit, "Hello, world!\r\nSecond line\r\n", &sink.writer);
+    try std.testing.expectEqualStrings("Hello, world!\r\nSecond line\r\n", sink.written());
 
     // Exact 998-octet line succeeds
     var ok_line: [998 + 2 + 3]u8 = undefined;
@@ -496,56 +481,53 @@ test "cte 7bit encode validates bytes, CRLF, and 998-octet line limit" {
     ok_line[998] = '\r';
     ok_line[999] = '\n';
     @memcpy(ok_line[1000..1003], "end");
-    sink.list.clearRetainingCapacity();
-    try encode(.cte_7bit, &ok_line, &w);
-    try std.testing.expectEqualSlices(u8, &ok_line, sink.items());
+    sink.clearRetainingCapacity();
+    try encode(.cte_7bit, &ok_line, &sink.writer);
+    try std.testing.expectEqualSlices(u8, &ok_line, sink.written());
 
     // 999-octet line fails before writing any bytes
     var long_line: [999]u8 = @splat('a');
-    sink.list.clearRetainingCapacity();
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, &long_line, &w));
-    try std.testing.expectEqual(@as(usize, 0), sink.items().len);
+    sink.clearRetainingCapacity();
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, &long_line, &sink.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink.written().len);
 
     // Rejects NUL, high bytes (> 0x7F), bare CR, trailing CR, and bare LF
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\x00b", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "caf\xc3\xa9", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\rb", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "abc\r", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\nb", &w));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\x00b", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "caf\xc3\xa9", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\rb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "abc\r", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\nb", &sink.writer));
 }
 
 test "cte 8bit encode allows high bytes but rejects NUL, bare CR/LF, and >998 lines" {
-    var sink = writer.ByteCollector.init(std.testing.allocator);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
-    var w = sink.writer();
 
     // Valid UTF-8 / 8bit with CRLF
     const utf8_msg = "caf\xc3\xa9\r\n\xff\x80\r\n";
-    try encode(.cte_8bit, utf8_msg, &w);
-    try std.testing.expectEqualSlices(u8, utf8_msg, sink.items());
+    try encode(.cte_8bit, utf8_msg, &sink.writer);
+    try std.testing.expectEqualSlices(u8, utf8_msg, sink.written());
 
     // Still rejects NUL, bare CR, bare LF, and >998-octet lines
     var long_line: [999]u8 = @splat(0x80);
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\x00b", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\rb", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\nb", &w));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, &long_line, &w));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\x00b", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\rb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\nb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, &long_line, &sink.writer));
 }
 
 test "cte 7bit and 8bit decode pass through verbatim" {
     const non_rfc = "raw\n\x00\xffdata";
 
-    var sink7 = writer.ByteCollector.init(std.testing.allocator);
+    var sink7: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink7.deinit();
-    var w7 = sink7.writer();
-    try decode(.cte_7bit, non_rfc, &w7);
-    try std.testing.expectEqualSlices(u8, non_rfc, sink7.items());
+    try decode(.cte_7bit, non_rfc, &sink7.writer);
+    try std.testing.expectEqualSlices(u8, non_rfc, sink7.written());
 
-    var sink8 = writer.ByteCollector.init(std.testing.allocator);
+    var sink8: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink8.deinit();
-    var w8 = sink8.writer();
-    try decode(.cte_8bit, non_rfc, &w8);
-    try std.testing.expectEqualSlices(u8, non_rfc, sink8.items());
+    try decode(.cte_8bit, non_rfc, &sink8.writer);
+    try std.testing.expectEqualSlices(u8, non_rfc, sink8.written());
 }
 
 test "cte base64 encode RFC vectors and 76-column CRLF wrapping" {
@@ -560,47 +542,42 @@ test "cte base64 encode RFC vectors and 76-column CRLF wrapping" {
     };
 
     inline for (cases) |tc| {
-        var sink = writer.ByteCollector.init(std.testing.allocator);
+        var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var w = sink.writer();
-        try encode(.cte_base64, tc[0], &w);
-        try std.testing.expectEqualStrings(tc[1], sink.items());
+        try encode(.cte_base64, tc[0], &sink.writer);
+        try std.testing.expectEqualStrings(tc[1], sink.written());
     }
 
     // 57 raw bytes -> exact 76 base64 chars with no CRLF
     const exact57: [57]u8 = @splat('A');
-    var sink57 = writer.ByteCollector.init(std.testing.allocator);
+    var sink57: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink57.deinit();
-    var w57 = sink57.writer();
-    try encode(.cte_base64, &exact57, &w57);
-    try std.testing.expectEqual(@as(usize, 76), sink57.items().len);
-    try std.testing.expect(std.mem.indexOf(u8, sink57.items(), "\r\n") == null);
+    try encode(.cte_base64, &exact57, &sink57.writer);
+    try std.testing.expectEqual(@as(usize, 76), sink57.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, sink57.written(), "\r\n") == null);
 
     // 58 raw bytes -> 76 chars + "\r\n" + 4 chars ("QQ==")
     const over57: [58]u8 = @splat('A');
-    var sink58 = writer.ByteCollector.init(std.testing.allocator);
+    var sink58: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink58.deinit();
-    var w58 = sink58.writer();
-    try encode(.cte_base64, &over57, &w58);
-    try std.testing.expectEqual(@as(usize, 76 + 2 + 4), sink58.items().len);
-    try std.testing.expectEqualStrings("\r\n", sink58.items()[76..78]);
-    try std.testing.expectEqualStrings("QQ==", sink58.items()[78..82]);
+    try encode(.cte_base64, &over57, &sink58.writer);
+    try std.testing.expectEqual(@as(usize, 76 + 2 + 4), sink58.written().len);
+    try std.testing.expectEqualStrings("\r\n", sink58.written()[76..78]);
+    try std.testing.expectEqualStrings("QQ==", sink58.written()[78..82]);
 }
 
 test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and rejects invalid syntax" {
     // Whitespace-laden MIME base64 decodes cleanly
-    var ws_sink = writer.ByteCollector.init(std.testing.allocator);
+    var ws_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer ws_sink.deinit();
-    var ws_w = ws_sink.writer();
-    try decode(.cte_base64, "  Zm9v\r\n\tYmFy \n", &ws_w);
-    try std.testing.expectEqualStrings("foobar", ws_sink.items());
+    try decode(.cte_base64, "  Zm9v\r\n\tYmFy \n", &ws_sink.writer);
+    try std.testing.expectEqualStrings("foobar", ws_sink.written());
 
     // Whitespace-only input decodes to empty
-    var empty_sink = writer.ByteCollector.init(std.testing.allocator);
+    var empty_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer empty_sink.deinit();
-    var empty_w = empty_sink.writer();
-    try decode(.cte_base64, " \r\n\t ", &empty_w);
-    try std.testing.expectEqual(@as(usize, 0), empty_sink.items().len);
+    try decode(.cte_base64, " \r\n\t ", &empty_sink.writer);
+    try std.testing.expectEqual(@as(usize, 0), empty_sink.written().len);
 
     // Multi-chunk round-trip (>4096 base64 chars, covering all 256 byte values)
     var payload: [4000]u8 = undefined;
@@ -608,17 +585,15 @@ test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and r
         slot.* = @intCast(i & 0xFF);
     }
 
-    var enc_sink = writer.ByteCollector.init(std.testing.allocator);
+    var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer enc_sink.deinit();
-    var enc_w = enc_sink.writer();
-    try encode(.cte_base64, &payload, &enc_w);
-    try std.testing.expect(enc_sink.items().len > 4096);
+    try encode(.cte_base64, &payload, &enc_sink.writer);
+    try std.testing.expect(enc_sink.written().len > 4096);
 
-    var dec_sink = writer.ByteCollector.init(std.testing.allocator);
+    var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_sink.deinit();
-    var dec_w = dec_sink.writer();
-    try decode(.cte_base64, enc_sink.items(), &dec_w);
-    try std.testing.expectEqualSlices(u8, &payload, dec_sink.items());
+    try decode(.cte_base64, enc_sink.written(), &dec_sink.writer);
+    try std.testing.expectEqualSlices(u8, &payload, dec_sink.written());
 
     // Invalid base64 inputs -> Error.InvalidSyntax
     const bad_inputs = [_][]const u8{
@@ -630,8 +605,8 @@ test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and r
         "Zg==\r\nZm9v", // data on next line after padding
     };
     for (bad_inputs) |bad| {
-        var nw = writer.Writer.nullWriter();
-        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_base64, bad, &nw));
+        var discarding: std.Io.Writer.Discarding = .init(&.{});
+        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_base64, bad, &discarding.writer));
     }
 }
 
@@ -651,11 +626,10 @@ test "cte quoted-printable decode handles hex, soft line breaks, trailing whites
     };
 
     inline for (cases) |tc| {
-        var sink = writer.ByteCollector.init(std.testing.allocator);
+        var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var w = sink.writer();
-        try decode(.cte_quoted_printable, tc[0], &w);
-        try std.testing.expectEqualSlices(u8, tc[1], sink.items());
+        try decode(.cte_quoted_printable, tc[0], &sink.writer);
+        try std.testing.expectEqualSlices(u8, tc[1], sink.written());
     }
 
     const bad_inputs = [_][]const u8{
@@ -666,8 +640,8 @@ test "cte quoted-printable decode handles hex, soft line breaks, trailing whites
         "abc=",
     };
     for (bad_inputs) |bad| {
-        var nw = writer.Writer.nullWriter();
-        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_quoted_printable, bad, &nw));
+        var discarding: std.Io.Writer.Discarding = .init(&.{});
+        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_quoted_printable, bad, &discarding.writer));
     }
 }
 
@@ -684,39 +658,35 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
     };
 
     inline for (cases) |tc| {
-        var sink = writer.ByteCollector.init(std.testing.allocator);
+        var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var w = sink.writer();
-        try encode(.cte_quoted_printable, tc[0], &w);
-        try std.testing.expectEqualStrings(tc[1], sink.items());
+        try encode(.cte_quoted_printable, tc[0], &sink.writer);
+        try std.testing.expectEqualStrings(tc[1], sink.written());
     }
 
     // Exact 76-char line does not wrap
     const exact76: [76]u8 = @splat('a');
-    var sink76 = writer.ByteCollector.init(std.testing.allocator);
+    var sink76: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink76.deinit();
-    var w76 = sink76.writer();
-    try encode(.cte_quoted_printable, &exact76, &w76);
-    try std.testing.expectEqual(@as(usize, 76), sink76.items().len);
-    try std.testing.expect(std.mem.indexOf(u8, sink76.items(), "=\r\n") == null);
+    try encode(.cte_quoted_printable, &exact76, &sink76.writer);
+    try std.testing.expectEqual(@as(usize, 76), sink76.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, sink76.written(), "=\r\n") == null);
 
     // 77-char line wraps at 75 chars + "=\r\n" + remaining 2 chars
     const over76: [77]u8 = @splat('a');
-    var sink77 = writer.ByteCollector.init(std.testing.allocator);
+    var sink77: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink77.deinit();
-    var w77 = sink77.writer();
-    try encode(.cte_quoted_printable, &over76, &w77);
-    try std.testing.expectEqual(@as(usize, 75 + 3 + 2), sink77.items().len);
-    try std.testing.expectEqualStrings("=\r\n", sink77.items()[75..78]);
+    try encode(.cte_quoted_printable, &over76, &sink77.writer);
+    try std.testing.expectEqual(@as(usize, 75 + 3 + 2), sink77.written().len);
+    try std.testing.expectEqualStrings("=\r\n", sink77.written()[75..78]);
 
     // Never splits a =XX escape across a soft line break (74 'a's + '=' at col 75 -> wraps before =3D)
     var split_in: [75]u8 = @splat('a');
     split_in[74] = '=';
-    var split_sink = writer.ByteCollector.init(std.testing.allocator);
+    var split_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer split_sink.deinit();
-    var split_w = split_sink.writer();
-    try encode(.cte_quoted_printable, &split_in, &split_w);
-    try std.testing.expectEqualStrings("=\r\n=3D", split_sink.items()[74..]);
+    try encode(.cte_quoted_printable, &split_in, &split_sink.writer);
+    try std.testing.expectEqualStrings("=\r\n=3D", split_sink.written()[74..]);
 
     // Full 256-byte binary payload round-trips byte-for-byte with every line <= 76 chars
     var all_bytes: [256]u8 = undefined;
@@ -724,21 +694,19 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
         slot.* = @intCast(idx);
     }
 
-    var enc_sink = writer.ByteCollector.init(std.testing.allocator);
+    var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer enc_sink.deinit();
-    var enc_w = enc_sink.writer();
-    try encode(.cte_quoted_printable, &all_bytes, &enc_w);
+    try encode(.cte_quoted_printable, &all_bytes, &enc_sink.writer);
 
-    var lines = std.mem.splitSequence(u8, enc_sink.items(), "\r\n");
+    var lines = std.mem.splitSequence(u8, enc_sink.written(), "\r\n");
     while (lines.next()) |line| {
         try std.testing.expect(line.len <= 76);
     }
 
-    var dec_sink = writer.ByteCollector.init(std.testing.allocator);
+    var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_sink.deinit();
-    var dec_w = dec_sink.writer();
-    try decode(.cte_quoted_printable, enc_sink.items(), &dec_w);
-    try std.testing.expectEqualSlices(u8, &all_bytes, dec_sink.items());
+    try decode(.cte_quoted_printable, enc_sink.written(), &dec_sink.writer);
+    try std.testing.expectEqualSlices(u8, &all_bytes, dec_sink.written());
 }
 
 test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
@@ -750,11 +718,10 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
         " to the aid of their country.";
     const rfc_expected = "Now's the time for all folk to come to the aid of their country.";
 
-    var rfc_sink = writer.ByteCollector.init(std.testing.allocator);
+    var rfc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer rfc_sink.deinit();
-    var rfc_w = rfc_sink.writer();
-    try decode(.cte_quoted_printable, rfc_encoded, &rfc_w);
-    try std.testing.expectEqualStrings(rfc_expected, rfc_sink.items());
+    try decode(.cte_quoted_printable, rfc_encoded, &rfc_sink.writer);
+    try std.testing.expectEqualStrings(rfc_expected, rfc_sink.written());
 
     // RFC 2045 §6.7 Rule #1 (form feed =0C, equals =3D) & Rule #4 (=0D, =0A, =0A=0D, =0D=0A)
     const rule_decode_cases = .{
@@ -770,19 +737,17 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
         .{ "keep=09  ", "keep\t" },
     };
     inline for (rule_decode_cases) |tc| {
-        var sink = writer.ByteCollector.init(std.testing.allocator);
+        var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        var w = sink.writer();
-        try decode(.cte_quoted_printable, tc[0], &w);
-        try std.testing.expectEqualSlices(u8, tc[1], sink.items());
+        try decode(.cte_quoted_printable, tc[0], &sink.writer);
+        try std.testing.expectEqualSlices(u8, tc[1], sink.written());
     }
 
     // RFC 2045 §6.7 Rule #2 boundary octets: 32(' '), 33('!'), 60('<'), 61('='), 62('>'), 126('~'), 127(DEL)
-    var b_sink = writer.ByteCollector.init(std.testing.allocator);
+    var b_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer b_sink.deinit();
-    var b_w = b_sink.writer();
-    try encode(.cte_quoted_printable, "\x0C !<= >~\x7F", &b_w);
-    try std.testing.expectEqualStrings("=0C !<=3D >~=7F", b_sink.items());
+    try encode(.cte_quoted_printable, "\x0C !<= >~\x7F", &b_sink.writer);
+    try std.testing.expectEqualStrings("=0C !<=3D >~=7F", b_sink.written());
 
     // Large payload (>4096 encoded bytes) exercising encoder's 4 KiB stack buffer flush
     var large_in: [3000]u8 = undefined;
@@ -797,22 +762,20 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
         };
     }
 
-    var large_enc_sink = writer.ByteCollector.init(std.testing.allocator);
+    var large_enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer large_enc_sink.deinit();
-    var large_enc_w = large_enc_sink.writer();
-    try encode(.cte_quoted_printable, &large_in, &large_enc_w);
-    try std.testing.expect(large_enc_sink.items().len > 4096);
+    try encode(.cte_quoted_printable, &large_in, &large_enc_sink.writer);
+    try std.testing.expect(large_enc_sink.written().len > 4096);
 
-    var enc_lines = std.mem.splitSequence(u8, large_enc_sink.items(), "\r\n");
+    var enc_lines = std.mem.splitSequence(u8, large_enc_sink.written(), "\r\n");
     while (enc_lines.next()) |line| {
         try std.testing.expect(line.len <= 76);
     }
 
-    var large_dec_sink = writer.ByteCollector.init(std.testing.allocator);
+    var large_dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer large_dec_sink.deinit();
-    var large_dec_w = large_dec_sink.writer();
-    try decode(.cte_quoted_printable, large_enc_sink.items(), &large_dec_w);
-    try std.testing.expectEqualSlices(u8, &large_in, large_dec_sink.items());
+    try decode(.cte_quoted_printable, large_enc_sink.written(), &large_dec_sink.writer);
+    try std.testing.expectEqualSlices(u8, &large_in, large_dec_sink.written());
 }
 
 test "cte selectAuto picks 7bit, quoted-printable, or base64" {
@@ -839,16 +802,14 @@ test "cte selectAuto picks 7bit, quoted-printable, or base64" {
     };
     for (samples) |sample| {
         const chosen = selectAuto(sample);
-        var enc_sink = writer.ByteCollector.init(std.testing.allocator);
+        var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer enc_sink.deinit();
-        var enc_w = enc_sink.writer();
-        try encode(.cte_auto, sample, &enc_w);
+        try encode(.cte_auto, sample, &enc_sink.writer);
 
-        var dec_sink = writer.ByteCollector.init(std.testing.allocator);
+        var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer dec_sink.deinit();
-        var dec_w = dec_sink.writer();
-        try decode(chosen, enc_sink.items(), &dec_w);
-        try std.testing.expectEqualSlices(u8, sample, dec_sink.items());
+        try decode(chosen, enc_sink.written(), &dec_sink.writer);
+        try std.testing.expectEqualSlices(u8, sample, dec_sink.written());
     }
 }
 
@@ -859,36 +820,34 @@ test "fuzz cte base64, quoted-printable, and auto encode/decode round-trip" {
             const input = buf[0..smith.slice(&buf)];
 
             // Arbitrary decode must never panic
-            var nw = writer.Writer.nullWriter();
-            decode(.cte_base64, input, &nw) catch {};
-            decode(.cte_quoted_printable, input, &nw) catch {};
+            var discarding: std.Io.Writer.Discarding = .init(&.{});
+            decode(.cte_base64, input, &discarding.writer) catch {};
+            decode(.cte_quoted_printable, input, &discarding.writer) catch {};
 
-            var enc = writer.ByteCollector.init(std.testing.allocator);
+            var enc: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer enc.deinit();
-            var dec = writer.ByteCollector.init(std.testing.allocator);
+            var dec: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer dec.deinit();
-            var enc_w = enc.writer();
-            var dec_w = dec.writer();
 
             // Base64 encode -> decode must round-trip identically
-            try encode(.cte_base64, input, &enc_w);
-            try decode(.cte_base64, enc.items(), &dec_w);
-            try std.testing.expectEqualSlices(u8, input, dec.items());
+            try encode(.cte_base64, input, &enc.writer);
+            try decode(.cte_base64, enc.written(), &dec.writer);
+            try std.testing.expectEqualSlices(u8, input, dec.written());
 
             // Quoted-printable encode -> decode must round-trip identically
-            enc.list.clearRetainingCapacity();
-            dec.list.clearRetainingCapacity();
-            try encode(.cte_quoted_printable, input, &enc_w);
-            try decode(.cte_quoted_printable, enc.items(), &dec_w);
-            try std.testing.expectEqualSlices(u8, input, dec.items());
+            enc.clearRetainingCapacity();
+            dec.clearRetainingCapacity();
+            try encode(.cte_quoted_printable, input, &enc.writer);
+            try decode(.cte_quoted_printable, enc.written(), &dec.writer);
+            try std.testing.expectEqualSlices(u8, input, dec.written());
 
             // Auto encode -> decode must round-trip identically
-            enc.list.clearRetainingCapacity();
-            dec.list.clearRetainingCapacity();
+            enc.clearRetainingCapacity();
+            dec.clearRetainingCapacity();
             const chosen = selectAuto(input);
-            try encode(.cte_auto, input, &enc_w);
-            try decode(chosen, enc.items(), &dec_w);
-            try std.testing.expectEqualSlices(u8, input, dec.items());
+            try encode(.cte_auto, input, &enc.writer);
+            try decode(chosen, enc.written(), &dec.writer);
+            try std.testing.expectEqualSlices(u8, input, dec.written());
         }
     };
 
