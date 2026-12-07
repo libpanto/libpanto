@@ -214,7 +214,11 @@ export fn panto_doc_new(
     };
     out.* = null;
 
-    const doc = doclib.Document.create(allocator, root_kind) catch |e| {
+    const backing = alloclib.BackingAllocator.init(allocator) catch |e| {
+        return mapDocError(err, e);
+    };
+    const doc = doclib.Document.create(backing.allocator(), root_kind) catch |e| {
+        backing.deinit();
         return mapDocError(err, e);
     };
     out.* = doc.toOpaque();
@@ -270,7 +274,11 @@ fn parseBytesImpl(
         .column = 0,
         .message = "",
     };
-    const doc = parserlib.parseWithDetail(bytes, parsed_opts, borrow, raw_allocator, &detail) catch |e| {
+    const backing = alloclib.BackingAllocator.init(raw_allocator) catch |e| {
+        return mapParserError(err, e, detail);
+    };
+    const doc = parserlib.parseWithDetail(bytes, parsed_opts, borrow, backing.allocator(), &detail) catch |e| {
+        backing.deinit();
         return mapParserError(err, e, detail);
     };
     out.* = doc.toOpaque();
@@ -340,7 +348,10 @@ fn mapParserError(err: ?*PantoError, e: parserlib.Error, detail: parserlib.Error
 
 export fn panto_doc_destroy(doc: ?*PantoDoc) void {
     const raw = doc orelse return;
-    doclib.Document.fromOpaque(raw).destroy();
+    const d = doclib.Document.fromOpaque(raw);
+    const backing = alloclib.BackingAllocator.fromAllocator(d.backing);
+    d.destroy();
+    backing.deinit();
 }
 
 export fn panto_doc_source_bytes(doc: ?*const PantoDoc) PantoSlice {
@@ -1010,10 +1021,12 @@ export fn panto_part_decode_body_to_bytes(
     };
 
     // Validate optional custom allocator upfront.
-    var backing = alloclib.BackingAllocator.init(allocator) catch |e| return switch (e) {
+    const backing = alloclib.BackingAllocator.init(allocator) catch |e| return switch (e) {
         error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid allocator struct_size"),
         error.InvalidArgument => setError(err, .err_invalid_arg, "allocator missing alloc/free callback"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
     };
+    defer backing.deinit();
     const scratch_alloc = backing.allocator();
 
     var collect = writerlib.ByteCollector.init(scratch_alloc);
@@ -1132,10 +1145,12 @@ export fn panto_doc_write_to_bytes(
         error.InvalidArgument => setError(err, .err_invalid_arg, "invalid write options"),
     };
 
-    var backing = alloclib.BackingAllocator.init(allocator) catch |e| return switch (e) {
+    const backing = alloclib.BackingAllocator.init(allocator) catch |e| return switch (e) {
         error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid allocator struct_size"),
         error.InvalidArgument => setError(err, .err_invalid_arg, "allocator missing alloc/free callback"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
     };
+    defer backing.deinit();
     const scratch_alloc = backing.allocator();
 
     var collect = writerlib.ByteCollector.init(scratch_alloc);
@@ -2084,8 +2099,7 @@ test "VULN-06: C ABI memory-safety guards for PantoSlice, BackingAllocator, and 
         .realloc = null,
         .free = &BadAllocCtx.freeCb,
     };
-    var backing = try alloclib.BackingAllocator.init(&bad_c_alloc);
-    try std.testing.expectError(error.OutOfMemory, backing.allocator().alloc(u8, 16));
+    try std.testing.expectError(error.OutOfMemory, alloclib.BackingAllocator.init(&bad_c_alloc));
     try std.testing.expectEqual(@as(usize, 1), bad_ctx.freed_count);
 
     // 3. panto_bytes_free(null, bytes) safely frees even if caller mutates bytes.len.

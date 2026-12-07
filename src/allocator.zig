@@ -6,19 +6,30 @@
 const std = @import("std");
 const abi_types = @import("abi_types.zig");
 
-const InitError = error{
+pub const InitError = error{
     AbiMismatch,
     InvalidArgument,
+    OutOfMemory,
 };
 
 /// Wraps an optional C `panto_allocator_t` or defaults to `std.heap.smp_allocator`.
-/// The vtable is copied by value in `init()`, so callers may pass a stack-local
-/// `panto_allocator_t`, but `ctx` must outlive all allocations made through it.
+/// When a custom C allocator is provided, `init()` copies its vtable onto the heap
+/// (allocated via the C allocator itself) so `BackingAllocator` and any
+/// `std.mem.Allocator` returned by `allocator()` remain valid across moves and
+/// stack frames until `deinit()`. `ctx` must outlive all allocations made through it.
 pub const BackingAllocator = struct {
-    custom_allocator: ?abi_types.PantoAllocator,
+    custom_allocator: ?*abi_types.PantoAllocator,
 
-    /// Validates `raw` and copies its vtable by value.
-    /// When `raw` is null, `allocator()` returns Zig's built-in `smp_allocator`.
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .free = free,
+        .remap = remap,
+        .resize = resize,
+    };
+
+    /// Validates `raw` and copies its vtable onto the heap via `raw` itself.
+    /// When `raw` is null, returns a zero-allocation handle backed by `smp_allocator`.
+    /// Callers must pair a successful `init()` with `deinit()`.
     pub fn init(raw: ?*const abi_types.PantoAllocator) InitError!BackingAllocator {
         if (raw) |a| {
             if (a.struct_size != @sizeOf(abi_types.PantoAllocator)) {
@@ -34,29 +45,53 @@ pub const BackingAllocator = struct {
             }
 
             // `realloc` is optional because `remap()` always returns null (see below).
-            return BackingAllocator{
-                .custom_allocator = a.*,
+            var stack_copy = a.*;
+            const bootstrap: std.mem.Allocator = .{
+                .ptr = &stack_copy,
+                .vtable = &vtable,
+            };
+            const heap_custom = try bootstrap.create(abi_types.PantoAllocator);
+            heap_custom.* = stack_copy;
+
+            return .{
+                .custom_allocator = heap_custom,
             };
         }
 
-        return BackingAllocator{
+        return .{
             .custom_allocator = null,
         };
     }
 
+    /// Releases the heap-allocated `PantoAllocator` copy if one was created by `init()`.
+    /// Safe no-op for the default `smp_allocator` handle.
+    pub fn deinit(self: BackingAllocator) void {
+        if (self.custom_allocator) |heap_custom| {
+            var stack_copy = heap_custom.*;
+            const bootstrap: std.mem.Allocator = .{
+                .ptr = &stack_copy,
+                .vtable = &vtable,
+            };
+            bootstrap.destroy(heap_custom);
+        }
+    }
+
+    /// Recovers a `BackingAllocator` handle from a `std.mem.Allocator` previously
+    /// returned by `allocator()`. For non-C allocators (including `smp_allocator`),
+    /// returns a handle whose `deinit()` is a safe no-op.
+    pub fn fromAllocator(alloc_iface: std.mem.Allocator) BackingAllocator {
+        if (alloc_iface.vtable == &vtable) {
+            return .{
+                .custom_allocator = @ptrCast(@alignCast(alloc_iface.ptr)),
+            };
+        }
+        return .{ .custom_allocator = null };
+    }
+
     /// Returns a `std.mem.Allocator` backed by the custom C allocator or `smp_allocator`
     /// (thread-safe, zero-libc default).
-    /// When a custom allocator is configured, the returned `Allocator` stores a pointer to
-    /// `self.custom_allocator`; do not move `BackingAllocator` in memory while in use.
-    pub fn allocator(self: *BackingAllocator) std.mem.Allocator {
-        if (self.custom_allocator) |*custom| {
-            const vtable: std.mem.Allocator.VTable = .{
-                .alloc = alloc,
-                .free = free,
-                .remap = remap,
-                .resize = resize,
-            };
-
+    pub fn allocator(self: BackingAllocator) std.mem.Allocator {
+        if (self.custom_allocator) |custom| {
             return .{
                 .ptr = custom,
                 .vtable = &vtable,
@@ -166,7 +201,8 @@ test "BackingAllocator.init validation and default allocator" {
     }.cb;
 
     // NULL -> built-in smp_allocator
-    var default_backing = try BackingAllocator.init(null);
+    const default_backing = try BackingAllocator.init(null);
+    defer default_backing.deinit();
     const default_alloc = default_backing.allocator();
     const buf = try default_alloc.alloc(u8, 64);
     defer default_alloc.free(buf);
@@ -197,17 +233,14 @@ test "BackingAllocator.init validation and default allocator" {
         .free = null,
     }));
 
-    // Valid custom allocator with realloc == null is copied by value
-    var stack_vtable: abi_types.PantoAllocator = .{
+    // OOM when C alloc callback returns null
+    try std.testing.expectError(InitError.OutOfMemory, BackingAllocator.init(&.{
         .struct_size = @sizeOf(abi_types.PantoAllocator),
         .ctx = null,
         .alloc = &noop_alloc,
         .realloc = null,
         .free = &noop_free,
-    };
-    const copied = try BackingAllocator.init(&stack_vtable);
-    stack_vtable.struct_size = 0; // mutating caller's stack copy must not affect BackingAllocator
-    try std.testing.expectEqual(@as(u32, @sizeOf(abi_types.PantoAllocator)), copied.custom_allocator.?.struct_size);
+    }));
 }
 
 test "BackingAllocator custom C allocator handles arbitrary alignments, growth, arena, and OOM" {
@@ -259,7 +292,8 @@ test "BackingAllocator custom C allocator handles arbitrary alignments, growth, 
         .free = &MockCAlloc.freeCb,
     };
 
-    var backing = try BackingAllocator.init(&raw);
+    const backing = try BackingAllocator.init(&raw);
+    defer backing.deinit();
     const a = backing.allocator();
 
     // 1-byte, 8-byte, 16-byte, and 64-byte alignments all return properly aligned pointers
@@ -299,4 +333,71 @@ test "BackingAllocator custom C allocator handles arbitrary alignments, growth, 
     mock.fail_next = false;
 
     try std.testing.expect(mock.alloc_count > 0);
+}
+
+test "BackingAllocator.init, fromAllocator, and deinit lifecycle" {
+    // Null -> smp_allocator, fromAllocator + deinit is a safe no-op
+    const default_backing = try BackingAllocator.init(null);
+    const default_alloc = default_backing.allocator();
+    defer BackingAllocator.fromAllocator(default_alloc).deinit();
+    const default_buf = try default_alloc.alloc(u8, 32);
+    default_alloc.free(default_buf);
+
+    const MockCAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+        fail_next: bool = false,
+
+        const Meta = struct { total_len: usize };
+
+        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail_next) return null;
+            const total = @sizeOf(Meta) + size;
+            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch return null;
+            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
+            meta.total_len = total;
+            self.allocs += 1;
+            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const p: [*]u8 = @ptrCast(ptr orelse return);
+            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
+            const meta: *const Meta = @ptrCast(base);
+            self.backing.free(base[0..meta.total_len]);
+            self.frees += 1;
+        }
+    };
+
+    var mock: MockCAlloc = .{ .backing = std.testing.allocator };
+    var raw: abi_types.PantoAllocator = .{
+        .struct_size = @sizeOf(abi_types.PantoAllocator),
+        .ctx = &mock,
+        .alloc = &MockCAlloc.allocCb,
+        .realloc = null,
+        .free = &MockCAlloc.freeCb,
+    };
+
+    // OOM while heap-allocating the PantoAllocator copy
+    mock.fail_next = true;
+    try std.testing.expectError(error.OutOfMemory, BackingAllocator.init(&raw));
+    mock.fail_next = false;
+
+    const custom_backing = try BackingAllocator.init(&raw);
+    // Clobber stack-local vtable to verify init() copied it to the heap.
+    raw.struct_size = 0;
+    raw.alloc = null;
+    raw.free = null;
+
+    const custom_alloc = custom_backing.allocator();
+    const buf = try custom_alloc.alloc(u8, 64);
+    custom_alloc.free(buf);
+
+    // Round-trip through fromAllocator() and deinit().
+    BackingAllocator.fromAllocator(custom_alloc).deinit();
+    try std.testing.expect(mock.allocs > 0);
+    try std.testing.expectEqual(mock.allocs, mock.frees);
 }
