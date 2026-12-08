@@ -6,6 +6,7 @@
 //!   C99 layout and enable ABI mismatch checks.
 
 const std = @import("std");
+const types = @import("types.zig");
 
 pub const PantoStatus = enum(u32) {
     ok = 0,
@@ -34,6 +35,31 @@ pub const PantoCTE = enum(u32) {
     cte_base64 = 5,
     cte_unknown = 6,
     _,
+
+    pub fn toZig(self: PantoCTE) ?types.CTE {
+        return switch (self) {
+            .cte_auto => .auto,
+            .cte_7bit => .seven_bit,
+            .cte_8bit => .eight_bit,
+            .cte_binary => .binary,
+            .cte_quoted_printable => .quoted_printable,
+            .cte_base64 => .base64,
+            .cte_unknown => .unknown,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(cte: types.CTE) PantoCTE {
+        return switch (cte) {
+            .auto => .cte_auto,
+            .seven_bit => .cte_7bit,
+            .eight_bit => .cte_8bit,
+            .binary => .cte_binary,
+            .quoted_printable => .cte_quoted_printable,
+            .base64 => .cte_base64,
+            .unknown => .cte_unknown,
+        };
+    }
 };
 
 pub const PantoPartKind = enum(u32) {
@@ -41,6 +67,23 @@ pub const PantoPartKind = enum(u32) {
     multipart = 1,
     message = 2,
     _,
+
+    pub fn toZig(self: PantoPartKind) ?types.PartKind {
+        return switch (self) {
+            .leaf => .leaf,
+            .multipart => .multipart,
+            .message => .message,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(kind: types.PartKind) PantoPartKind {
+        return switch (kind) {
+            .leaf => .leaf,
+            .multipart => .multipart,
+            .message => .message,
+        };
+    }
 };
 
 pub const PantoLineEnding = enum(u32) {
@@ -48,12 +91,29 @@ pub const PantoLineEnding = enum(u32) {
     crlf = 1,
     lf = 2,
     _,
+
+    pub fn toZig(self: PantoLineEnding) ?types.LineEnding {
+        return switch (self) {
+            .preserve => .preserve,
+            .crlf => .crlf,
+            .lf => .lf,
+            _ => null,
+        };
+    }
 };
 
 pub const PantoParseMode = enum(u32) {
     lenient = 0,
     strict = 1,
     _,
+
+    pub fn toZig(self: PantoParseMode) ?types.ParseMode {
+        return switch (self) {
+            .lenient => .lenient,
+            .strict => .strict,
+            _ => null,
+        };
+    }
 };
 
 pub const PantoDiagSeverity = enum(u32) {
@@ -61,6 +121,14 @@ pub const PantoDiagSeverity = enum(u32) {
     warning = 1,
     err = 2,
     _,
+
+    pub fn fromZig(sev: types.DiagSeverity) PantoDiagSeverity {
+        return switch (sev) {
+            .info => .info,
+            .warning => .warning,
+            .err => .err,
+        };
+    }
 };
 
 pub const PantoDiagCode = enum(u32) {
@@ -80,6 +148,26 @@ pub const PantoDiagCode = enum(u32) {
     invalid_base64 = 13,
     invalid_quoted_printable = 14,
     _,
+
+    pub fn fromZig(code: types.DiagCode) PantoDiagCode {
+        return switch (code) {
+            .none => .none,
+            .missing_mime_version => .missing_mime_version,
+            .missing_closing_boundary => .missing_closing_boundary,
+            .line_too_long => .line_too_long,
+            .bare_lf => .bare_lf,
+            .bare_cr => .bare_cr,
+            .illegal_composite_cte => .illegal_composite_cte,
+            .unknown_cte => .unknown_cte,
+            .malformed_header => .malformed_header,
+            .duplicate_content_id => .duplicate_content_id,
+            .boundary_collision => .boundary_collision,
+            .missing_related_type => .missing_related_type,
+            .truncated_part => .truncated_part,
+            .invalid_base64 => .invalid_base64,
+            .invalid_quoted_printable => .invalid_quoted_printable,
+        };
+    }
 };
 
 pub const PantoParseFlags = struct {
@@ -184,6 +272,14 @@ pub const PantoSpan = extern struct {
     offset: usize,
     len: usize,
     valid: bool,
+
+    pub fn fromZig(span: types.Span) PantoSpan {
+        return .{
+            .offset = span.offset,
+            .len = span.len,
+            .valid = span.valid,
+        };
+    }
 };
 
 pub const PantoError = extern struct {

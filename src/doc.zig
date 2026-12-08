@@ -10,13 +10,12 @@
 //!   newly created documents); untouched parsed parts and headers point into it,
 //!   so callers must keep that buffer alive until `Document.destroy()`.
 
-const abi_types = @import("abi_types.zig");
+const types = @import("types.zig");
 const std = @import("std");
 const headers = @import("headers.zig");
 const ctelib = @import("cte.zig");
 
 pub const Error = error{
-    AbiMismatch,
     InvalidArgument,
     InvalidState,
     InvalidHeader,
@@ -30,9 +29,9 @@ pub const Error = error{
 };
 
 pub const Diagnostic = struct {
-    code: abi_types.PantoDiagCode,
-    severity: abi_types.PantoDiagSeverity,
-    span: abi_types.PantoSpan,
+    code: types.DiagCode,
+    severity: types.DiagSeverity,
+    span: types.Span,
     message: []const u8,
     part: ?*const Part,
 };
@@ -44,9 +43,7 @@ pub const Document = struct {
     source: []const u8,
     diagnostics: std.ArrayList(Diagnostic),
 
-    pub fn create(allocator: std.mem.Allocator, root_kind: abi_types.PantoPartKind) Error!*Document {
-        try validateKind(root_kind);
-
+    pub fn create(allocator: std.mem.Allocator, root_kind: types.PartKind) Error!*Document {
         const doc = try allocator.create(Document);
         doc.backing = allocator;
         doc.source = "";
@@ -71,29 +68,11 @@ pub const Document = struct {
         backing.destroy(self);
     }
 
-    pub fn toOpaque(self: *Document) *abi_types.PantoDoc {
-        return @ptrCast(self);
-    }
-
-    pub fn toOpaqueConst(self: *const Document) *const abi_types.PantoDoc {
-        return @ptrCast(self);
-    }
-
-    pub fn fromOpaque(ptr: *abi_types.PantoDoc) *Document {
-        return @ptrCast(@alignCast(ptr));
-    }
-
-    pub fn fromOpaqueConst(ptr: *const abi_types.PantoDoc) *const Document {
-        return @ptrCast(@alignCast(ptr));
-    }
-
     pub fn addDiagnostic(self: *Document, diag: Diagnostic) Error!void {
         return self.diagnostics.append(self.arena.allocator(), diag);
     }
 
-    pub fn createPart(self: *Document, kind: abi_types.PantoPartKind) Error!*Part {
-        try validateKind(kind);
-
+    pub fn createPart(self: *Document, kind: types.PartKind) Error!*Part {
         const new_part = try self.arena.allocator().create(Part);
         new_part.* = .{
             .doc = self,
@@ -119,13 +98,6 @@ pub const Document = struct {
         self.root = new_root;
         return old_root;
     }
-
-    fn validateKind(kind: abi_types.PantoPartKind) Error!void {
-        switch (kind) {
-            .leaf, .multipart, .message => {},
-            _ => return Error.InvalidArgument,
-        }
-    }
 };
 
 /// Leaf part body storage.
@@ -149,14 +121,14 @@ pub const Body = union(enum) {
 /// parser clears `dirty` and populates spans for untouched parsed parts.
 pub const Part = struct {
     doc: *Document,
-    kind: abi_types.PantoPartKind,
+    kind: types.PartKind,
     parent: ?*Part = null,
     children: std.ArrayList(*Part) = .empty,
     dirty: bool = true,
     destroyed: bool = false,
-    raw_span: abi_types.PantoSpan = .{ .offset = 0, .len = 0, .valid = false },
-    header_span: abi_types.PantoSpan = .{ .offset = 0, .len = 0, .valid = false },
-    body_span: abi_types.PantoSpan = .{ .offset = 0, .len = 0, .valid = false },
+    raw_span: types.Span = .invalid,
+    header_span: types.Span = .invalid,
+    body_span: types.Span = .invalid,
     headers: std.ArrayList(headers.Header) = .empty,
     headers_dirty: bool = false,
 
@@ -180,12 +152,12 @@ pub const Part = struct {
         }
 
         // no children for leaf parts.
-        if (self.kind == abi_types.PantoPartKind.leaf) {
+        if (self.kind == types.PartKind.leaf) {
             return Error.InvalidState;
         }
 
         // message only allows 0 or 1 children.
-        if (self.kind == abi_types.PantoPartKind.message and self.children.items.len > 0) {
+        if (self.kind == types.PartKind.message and self.children.items.len > 0) {
             return Error.InvalidState;
         }
 
@@ -238,7 +210,7 @@ pub const Part = struct {
             return Error.InvalidState;
         }
 
-        if (self.kind != abi_types.PantoPartKind.multipart) {
+        if (self.kind != types.PartKind.multipart) {
             return Error.InvalidState;
         }
 
@@ -436,7 +408,7 @@ pub const Part = struct {
     /// Passing `""` clears the explicit boundary so the serializer will
     /// auto-generate a collision-free one.
     pub fn setBoundary(self: *Part, boundary: []const u8) Error!void {
-        if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
+        if (self.kind != types.PartKind.multipart or self.destroyed) {
             return Error.InvalidState;
         }
 
@@ -454,7 +426,7 @@ pub const Part = struct {
     }
 
     pub fn setPreamble(self: *Part, preamble: []const u8) Error!void {
-        if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
+        if (self.kind != types.PartKind.multipart or self.destroyed) {
             return Error.InvalidState;
         }
 
@@ -469,7 +441,7 @@ pub const Part = struct {
     }
 
     pub fn setEpilogue(self: *Part, epilogue: []const u8) Error!void {
-        if (self.kind != abi_types.PantoPartKind.multipart or self.destroyed) {
+        if (self.kind != types.PartKind.multipart or self.destroyed) {
             return Error.InvalidState;
         }
 
@@ -547,36 +519,36 @@ pub const Part = struct {
         return self.headers.items[idx].value;
     }
 
-    pub fn cte(self: *const Part) abi_types.PantoCTE {
+    pub fn cte(self: *const Part) types.CTE {
         const v = headers.Header.singleToken(self.cteRaw()) orelse {
-            return abi_types.PantoCTE.cte_unknown;
+            return .unknown;
         };
 
         if (v.len == 0) {
             // default per RFC 2045 6.1
-            return abi_types.PantoCTE.cte_7bit;
+            return .seven_bit;
         }
 
         if (std.ascii.eqlIgnoreCase(v, "7bit")) {
-            return abi_types.PantoCTE.cte_7bit;
+            return .seven_bit;
         }
         if (std.ascii.eqlIgnoreCase(v, "8bit")) {
-            return abi_types.PantoCTE.cte_8bit;
+            return .eight_bit;
         }
 
         if (std.ascii.eqlIgnoreCase(v, "base64")) {
-            return abi_types.PantoCTE.cte_base64;
+            return .base64;
         }
 
         if (std.ascii.eqlIgnoreCase(v, "binary")) {
-            return abi_types.PantoCTE.cte_binary;
+            return .binary;
         }
 
         if (std.ascii.eqlIgnoreCase(v, "quoted-printable")) {
-            return abi_types.PantoCTE.cte_quoted_printable;
+            return .quoted_printable;
         }
 
-        return abi_types.PantoCTE.cte_unknown;
+        return .unknown;
     }
 
     /// Returns raw transfer-encoded bytes for a `.leaf` part, or `""` if the
@@ -593,63 +565,62 @@ pub const Part = struct {
         };
     }
 
-    fn cteName(value: abi_types.PantoCTE) []const u8 {
+    fn cteName(value: types.CTE) []const u8 {
         return switch (value) {
-            .cte_7bit => "7bit",
-            .cte_8bit => "8bit",
-            .cte_base64 => "base64",
-            .cte_quoted_printable => "quoted-printable",
-            .cte_binary => "binary",
-            else => unreachable,
+            .seven_bit => "7bit",
+            .eight_bit => "8bit",
+            .base64 => "base64",
+            .quoted_printable => "quoted-printable",
+            .binary => "binary",
+            .auto, .unknown => unreachable,
         };
     }
 
     /// Stores unencoded payload bytes on a `.leaf` part (copied into the
     /// document arena) and updates `Content-Transfer-Encoding`.
-    /// `.cte_auto` is resolved immediately via `ctelib.selectAuto()`; actual
+    /// `.auto` is resolved immediately via `ctelib.selectAuto()`; actual
     /// encoding happens during serialization.
-    pub fn setBodyDecoded(self: *Part, decoded_bytes: []const u8, target_cte: abi_types.PantoCTE) Error!void {
+    pub fn setBodyDecoded(self: *Part, decoded_bytes: []const u8, target_cte: types.CTE) Error!void {
         if (self.kind != .leaf or self.destroyed) {
             return Error.InvalidState;
         }
 
-        const resolved_cte: abi_types.PantoCTE = switch (target_cte) {
-            .cte_auto => ctelib.selectAuto(decoded_bytes),
-            .cte_7bit, .cte_8bit, .cte_binary, .cte_quoted_printable, .cte_base64 => target_cte,
-            .cte_unknown, _ => return Error.UnsupportedEncoding,
+        const resolved_cte: types.CTE = switch (target_cte) {
+            .auto => ctelib.selectAuto(decoded_bytes),
+            .seven_bit, .eight_bit, .binary, .quoted_printable, .base64 => target_cte,
+            .unknown => return Error.UnsupportedEncoding,
         };
 
         const dup = if (decoded_bytes.len == 0) "" else try self.doc.arena.allocator().dupe(u8, decoded_bytes);
         try self.setHeader("Content-Transfer-Encoding", cteName(resolved_cte));
 
         self.body = .{ .decoded = dup };
-        self.body_span = .{ .offset = 0, .len = 0, .valid = false };
+        self.body_span = .invalid;
         self.body_dirty = true;
         self.markDirty();
     }
 
     /// Stores already transfer-encoded bytes on a `.leaf` part (copied into the
     /// document arena). Updates `Content-Transfer-Encoding` for standard CTEs,
-    /// or leaves the existing header untouched for `.cte_auto`/`.cte_unknown`
+    /// or leaves the existing header untouched for `.auto`/`.unknown`
     /// so custom `x-` encodings can be preserved.
-    pub fn setBodyRaw(self: *Part, encoded_bytes: []const u8, encoding: abi_types.PantoCTE) Error!void {
+    pub fn setBodyRaw(self: *Part, encoded_bytes: []const u8, encoding: types.CTE) Error!void {
         if (self.kind != .leaf or self.destroyed) {
             return Error.InvalidState;
         }
 
         switch (encoding) {
-            .cte_7bit, .cte_8bit, .cte_binary, .cte_quoted_printable, .cte_base64 => {
+            .seven_bit, .eight_bit, .binary, .quoted_printable, .base64 => {
                 try self.setHeader("Content-Transfer-Encoding", cteName(encoding));
             },
-            .cte_auto, .cte_unknown => {
+            .auto, .unknown => {
                 // Leave any existing Content-Transfer-Encoding header untouched (useful for custom/x-token CTEs).
             },
-            _ => return Error.UnsupportedEncoding,
         }
 
         const dup = if (encoded_bytes.len == 0) "" else try self.doc.arena.allocator().dupe(u8, encoded_bytes);
         self.body = .{ .raw = dup };
-        self.body_span = .{ .offset = 0, .len = 0, .valid = false };
+        self.body_span = .invalid;
         self.body_dirty = true;
         self.markDirty();
     }
@@ -666,28 +637,12 @@ pub const Part = struct {
             },
             .raw => |bytes| {
                 const encoding = self.cte();
-                if (encoding == .cte_unknown) {
+                if (encoding == .unknown) {
                     return Error.UnsupportedEncoding;
                 }
                 try ctelib.decode(encoding, bytes, w);
             },
         }
-    }
-
-    pub fn toOpaque(self: *Part) *abi_types.PantoPart {
-        return @ptrCast(self);
-    }
-
-    pub fn toOpaqueConst(self: *const Part) *const abi_types.PantoPart {
-        return @ptrCast(self);
-    }
-
-    pub fn fromOpaque(ptr: *abi_types.PantoPart) *Part {
-        return @ptrCast(@alignCast(ptr));
-    }
-
-    pub fn fromOpaqueConst(ptr: *const abi_types.PantoPart) *const Part {
-        return @ptrCast(@alignCast(ptr));
     }
 };
 
@@ -695,19 +650,15 @@ test "Document.create and destroy" {
     const doc = try Document.create(std.testing.allocator, .leaf);
     defer doc.destroy();
 
-    try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc.root.kind);
+    try std.testing.expectEqual(types.PartKind.leaf, doc.root.kind);
     try std.testing.expectEqual(doc, doc.root.doc);
     try std.testing.expect(doc.root.parent == null);
     try std.testing.expect(doc.root.dirty);
     try std.testing.expect(!doc.root.destroyed);
     try std.testing.expectEqual(@as(usize, 0), doc.root.children.items.len);
 
-    // Invalid root_kind -> InvalidArgument
-    const bad_kind: abi_types.PantoPartKind = @fromBackingInt(@intCast(99));
-    try std.testing.expectError(error.InvalidArgument, Document.create(std.testing.allocator, bad_kind));
-
     const mp_doc = try Document.create(std.testing.allocator, .multipart);
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, mp_doc.root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, mp_doc.root.kind);
     mp_doc.destroy();
 }
 
@@ -720,14 +671,10 @@ test "Document.createPart and setRoot" {
 
     const orig_root = doc1.root;
 
-    // Invalid kind -> InvalidArgument
-    const bad_kind: abi_types.PantoPartKind = @fromBackingInt(@intCast(42));
-    try std.testing.expectError(Error.InvalidArgument, doc1.createPart(bad_kind));
-
     // Create a detached multipart node in doc1
     const new_root = try doc1.createPart(.multipart);
     try std.testing.expectEqual(doc1, new_root.doc);
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, new_root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, new_root.kind);
     try std.testing.expect(new_root.parent == null);
 
     // Setting root to current root -> InvalidState
@@ -956,14 +903,14 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try doc.root.insertChild(0, leaf);
 
     // Default CTE is 7bit when no header is present
-    try std.testing.expectEqual(abi_types.PantoCTE.cte_7bit, leaf.cte());
+    try std.testing.expectEqual(types.CTE.seven_bit, leaf.cte());
     try std.testing.expectEqualStrings("", leaf.cteRaw());
     try std.testing.expectEqualStrings("", leaf.bodyRaw());
 
-    // setBodyDecoded with .cte_auto picks base64 for binary with NUL and sets header
+    // setBodyDecoded with .auto picks base64 for binary with NUL and sets header
     const bin_payload = "\x89PNG\r\n\x1a\n\x00";
-    try leaf.setBodyDecoded(bin_payload, .cte_auto);
-    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, leaf.cte());
+    try leaf.setBodyDecoded(bin_payload, .auto);
+    try std.testing.expectEqual(types.CTE.base64, leaf.cte());
     try std.testing.expectEqualStrings("base64", leaf.cteRaw());
     try std.testing.expectEqualStrings("", leaf.bodyRaw()); // decoded body is not raw-resident
 
@@ -973,9 +920,9 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectEqualSlices(u8, bin_payload, sink1.written());
 
     // setBodyRaw stores pre-encoded base64 and decodeBodyToWriter decodes it
-    try leaf.setBodyRaw("Zm9v\r\nYmFy", .cte_base64);
+    try leaf.setBodyRaw("Zm9v\r\nYmFy", .base64);
     try std.testing.expectEqualStrings("Zm9v\r\nYmFy", leaf.bodyRaw());
-    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, leaf.cte());
+    try std.testing.expectEqual(types.CTE.base64, leaf.cte());
 
     var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
@@ -984,8 +931,8 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
 
     // Custom/unknown CTE preserves raw bytes and decodeBodyToWriter returns UnsupportedEncoding
     try leaf.setHeader("Content-Transfer-Encoding", "x-custom-cte");
-    try leaf.setBodyRaw("custom-bytes", .cte_unknown);
-    try std.testing.expectEqual(abi_types.PantoCTE.cte_unknown, leaf.cte());
+    try leaf.setBodyRaw("custom-bytes", .unknown);
+    try std.testing.expectEqual(types.CTE.unknown, leaf.cte());
     try std.testing.expectEqualStrings("x-custom-cte", leaf.cteRaw());
     try std.testing.expectEqualStrings("custom-bytes", leaf.bodyRaw());
 
@@ -993,7 +940,7 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectError(Error.UnsupportedEncoding, leaf.decodeBodyToWriter(&discarding.writer));
 
     // Non-leaf rejects body setters & decoder
-    try std.testing.expectError(Error.InvalidState, doc.root.setBodyDecoded("x", .cte_7bit));
-    try std.testing.expectError(Error.InvalidState, doc.root.setBodyRaw("x", .cte_7bit));
+    try std.testing.expectError(Error.InvalidState, doc.root.setBodyDecoded("x", .seven_bit));
+    try std.testing.expectError(Error.InvalidState, doc.root.setBodyRaw("x", .seven_bit));
     try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&discarding.writer));
 }

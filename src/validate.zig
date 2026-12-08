@@ -5,7 +5,7 @@
 //! status (warnings alone return `.ok`).
 
 const std = @import("std");
-const abi_types = @import("abi_types.zig");
+const types = @import("types.zig");
 const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
 const headerlib = @import("headers.zig");
@@ -72,9 +72,9 @@ const Validator = struct {
 
     fn emit(
         self: *Validator,
-        code: abi_types.PantoDiagCode,
-        severity: abi_types.PantoDiagSeverity,
-        span: abi_types.PantoSpan,
+        code: types.DiagCode,
+        severity: types.DiagSeverity,
+        span: types.Span,
         message: []const u8,
         part: ?*const doclib.Part,
         err_kind: ?Error,
@@ -177,7 +177,7 @@ const Validator = struct {
         }
 
         const cte = part.cte();
-        if (cte == .cte_unknown) {
+        if (cte == .unknown) {
             self.emit(
                 .unknown_cte,
                 .warning,
@@ -192,7 +192,7 @@ const Validator = struct {
         // message/global permits any CTE.
         const is_restricted_composite = (part.kind == .multipart or part.kind == .message or part.isMessageRfc822()) and !part.isMessageGlobal();
         if (is_restricted_composite) {
-            if (cte == .cte_base64 or cte == .cte_quoted_printable) {
+            if (cte == .base64 or cte == .quoted_printable) {
                 self.emit(
                     .illegal_composite_cte,
                     .err,
@@ -221,20 +221,10 @@ const Validator = struct {
                 }
             },
             .multipart => self.validateMultipart(part),
-            _ => {
-                self.emit(
-                    .none,
-                    .err,
-                    part.raw_span,
-                    "invalid entity kind",
-                    part,
-                    Error.InvalidState,
-                );
-            },
         }
     }
 
-    fn validateLeafBody(self: *Validator, part: *const doclib.Part, cte: abi_types.PantoCTE) void {
+    fn validateLeafBody(self: *Validator, part: *const doclib.Part, cte: types.CTE) void {
         // Discard output so Base64/QP decoding and .decoded
         // encoding can be validated in one pass with zero output allocation.
         var discarding: std.Io.Writer.Discarding = .init(&.{});
@@ -244,8 +234,8 @@ const Validator = struct {
             .empty => {},
             .raw => |bytes| {
                 switch (cte) {
-                    .cte_base64 => {
-                        ctelib.decode(.cte_base64, bytes, nw) catch {
+                    .base64 => {
+                        ctelib.decode(.base64, bytes, nw) catch {
                             self.emit(
                                 .invalid_base64,
                                 .err,
@@ -256,8 +246,8 @@ const Validator = struct {
                             );
                         };
                     },
-                    .cte_quoted_printable => {
-                        ctelib.decode(.cte_quoted_printable, bytes, nw) catch {
+                    .quoted_printable => {
+                        ctelib.decode(.quoted_printable, bytes, nw) catch {
                             self.emit(
                                 .invalid_quoted_printable,
                                 .err,
@@ -268,12 +258,12 @@ const Validator = struct {
                             );
                         };
                     },
-                    .cte_7bit => {
+                    .seven_bit => {
                         if (ctelib.findTextCteViolation(bytes, 0x7f)) |v| {
                             self.emitTextCteViolation(part, v, true);
                         }
                     },
-                    .cte_8bit => {
+                    .eight_bit => {
                         if (ctelib.findTextCteViolation(bytes, 0xff)) |v| {
                             self.emitTextCteViolation(part, v, false);
                         }
@@ -285,8 +275,8 @@ const Validator = struct {
                 // Check 7bit/8bit with findTextCteViolation() rather than ctelib.encode()
                 // so we emit specific diagnostic codes (.bare_cr, .bare_lf, .line_too_long)
                 // instead of a generic EncodingViolation.
-                if (cte == .cte_7bit or cte == .cte_8bit) {
-                    const is_7bit = cte == .cte_7bit;
+                if (cte == .seven_bit or cte == .eight_bit) {
+                    const is_7bit = cte == .seven_bit;
                     if (ctelib.findTextCteViolation(bytes, if (is_7bit) 0x7f else 0xff)) |v| {
                         self.emitTextCteViolation(part, v, is_7bit);
                     }
@@ -307,7 +297,7 @@ const Validator = struct {
     }
 
     fn emitTextCteViolation(self: *Validator, part: *const doclib.Part, v: ctelib.TextCteViolation, is_7bit: bool) void {
-        const code: abi_types.PantoDiagCode = switch (v) {
+        const code: types.DiagCode = switch (v) {
             .bare_cr => .bare_cr,
             .bare_lf => .bare_lf,
             .line_too_long => .line_too_long,
@@ -440,16 +430,16 @@ test "validateDoc reports warnings and errors without mutating doc and supports 
 
     const p1 = try doc.createPart(.leaf);
     try p1.addHeader("Content-ID", "<dup@example.com>");
-    try p1.setBodyRaw("!!!not-valid-base64!!!", .cte_base64);
+    try p1.setBodyRaw("!!!not-valid-base64!!!", .base64);
     try doc.root.insertChild(0, p1);
 
     const p2 = try doc.createPart(.leaf);
     try p2.addHeader("Content-ID", "<dup@example.com>");
-    try p2.setBodyRaw("contains --b1 collision", .cte_7bit);
+    try p2.setBodyRaw("contains --b1 collision", .seven_bit);
     try doc.root.insertChild(1, p2);
 
     const Collector = struct {
-        codes: [16]abi_types.PantoDiagCode = @splat(.none),
+        codes: [16]types.DiagCode = @splat(.none),
         count: usize = 0,
         stop_after: usize = 16,
 
@@ -462,7 +452,7 @@ test "validateDoc reports warnings and errors without mutating doc and supports 
             return self.count < self.stop_after;
         }
 
-        fn contains(self: *const @This(), code: abi_types.PantoDiagCode) bool {
+        fn contains(self: *const @This(), code: types.DiagCode) bool {
             for (self.codes[0..@min(self.count, self.codes.len)]) |c| {
                 if (c == code) {
                     return true;
@@ -498,7 +488,7 @@ test "validateDoc returns ok for a clean RFC-compliant document" {
     defer doc.destroy();
     try doc.root.addHeader("MIME-Version", "1.0");
     try doc.root.addHeader("Content-Type", "text/plain");
-    try doc.root.setBodyRaw("YWJj", .cte_base64);
+    try doc.root.setBodyRaw("YWJj", .base64);
 
     const res = validateDoc(doc, null, null);
     try std.testing.expect(res.err == null);
@@ -511,16 +501,16 @@ test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 
     try doc.root.addHeader("Content-Type", "text/plain; charset=utf-8");
 
     // Valid 8bit UTF-8 passes
-    try doc.root.setBodyRaw("caf\xc3\xa9\r\n", .cte_8bit);
+    try doc.root.setBodyRaw("caf\xc3\xa9\r\n", .eight_bit);
     try std.testing.expect(validateDoc(doc, null, null).err == null);
 
     // Embedded NUL violates 8bit
-    try doc.root.setBodyRaw("caf\x00\xc3\xa9", .cte_8bit);
+    try doc.root.setBodyRaw("caf\x00\xc3\xa9", .eight_bit);
     try std.testing.expectEqual(@as(?Error, Error.EncodingViolation), validateDoc(doc, null, null).err);
 
     // >998 octet line violates 8bit with .line_too_long diagnostic
     const long_line: [999]u8 = @splat(0xC3);
-    try doc.root.setBodyRaw(&long_line, .cte_8bit);
+    try doc.root.setBodyRaw(&long_line, .eight_bit);
     const State = struct {
         saw_long: bool = false,
         fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
@@ -557,7 +547,7 @@ test "VULN-05: linear-time duplicate Content-ID detection across many children" 
         else
             try std.fmt.bufPrint(&cid_buf, "<id-{d}@example.com>", .{i});
         try child.addHeader("Content-ID", cid);
-        try child.setBodyRaw("ok", .cte_7bit);
+        try child.setBodyRaw("ok", .seven_bit);
         try doc.root.insertChild(i, child);
     }
 
@@ -586,23 +576,23 @@ test "VULN-05: linear-time duplicate Content-ID detection across many children" 
 test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
     const Case = struct {
         body: []const u8,
-        cte: abi_types.PantoCTE,
-        expected_code: abi_types.PantoDiagCode,
+        cte: types.CTE,
+        expected_code: types.DiagCode,
         expected_msg_substr: []const u8,
     };
 
     const long_line: [999]u8 = @splat('a');
     const cases = [_]Case{
-        .{ .body = "hello\nworld", .cte = .cte_7bit, .expected_code = .bare_lf, .expected_msg_substr = "bare LF" },
-        .{ .body = "hello\rworld", .cte = .cte_7bit, .expected_code = .bare_cr, .expected_msg_substr = "bare CR" },
-        .{ .body = "caf\xc3\xa9", .cte = .cte_7bit, .expected_code = .none, .expected_msg_substr = "non-ASCII" },
-        .{ .body = "a\x00b", .cte = .cte_7bit, .expected_code = .none, .expected_msg_substr = "NUL" },
-        .{ .body = &long_line, .cte = .cte_7bit, .expected_code = .line_too_long, .expected_msg_substr = "998" },
-        .{ .body = "caf\xc3\xa9\n", .cte = .cte_8bit, .expected_code = .bare_lf, .expected_msg_substr = "8bit leaf body contains bare LF" },
+        .{ .body = "hello\nworld", .cte = .seven_bit, .expected_code = .bare_lf, .expected_msg_substr = "bare LF" },
+        .{ .body = "hello\rworld", .cte = .seven_bit, .expected_code = .bare_cr, .expected_msg_substr = "bare CR" },
+        .{ .body = "caf\xc3\xa9", .cte = .seven_bit, .expected_code = .none, .expected_msg_substr = "non-ASCII" },
+        .{ .body = "a\x00b", .cte = .seven_bit, .expected_code = .none, .expected_msg_substr = "NUL" },
+        .{ .body = &long_line, .cte = .seven_bit, .expected_code = .line_too_long, .expected_msg_substr = "998" },
+        .{ .body = "caf\xc3\xa9\n", .cte = .eight_bit, .expected_code = .bare_lf, .expected_msg_substr = "8bit leaf body contains bare LF" },
     };
 
     const Capture = struct {
-        code: abi_types.PantoDiagCode = .none,
+        code: types.DiagCode = .none,
         msg: []const u8 = "",
         fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -684,7 +674,7 @@ test "validateDoc duplicate Content-ID map spillover uses document allocator" {
         const child = try doc.createPart(.leaf);
         const cid = try std.fmt.bufPrint(&cid_buf, "<id-{d}@example.com>", .{i});
         try child.addHeader("Content-ID", cid);
-        try child.setBodyRaw("ok", .cte_7bit);
+        try child.setBodyRaw("ok", .seven_bit);
         try doc.root.insertChild(i, child);
     }
 

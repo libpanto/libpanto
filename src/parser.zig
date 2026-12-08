@@ -10,13 +10,12 @@
 //!   `doc.source` and start clean (`dirty = false`) so untouched subtrees can be
 //!   serialized verbatim.
 
-const abi_types = @import("abi_types.zig");
+const types = @import("types.zig");
 const doclib = @import("doc.zig");
 const std = @import("std");
 const headerlib = @import("headers.zig");
 
 pub const Error = error{
-    AbiMismatch,
     InvalidArgument,
     InvalidSyntax,
     LimitExceeded,
@@ -29,7 +28,7 @@ pub const Error = error{
 /// `max_line_bytes = 0` which selects the mode default (998 in `.strict`,
 /// 64 KiB in `.lenient`).
 pub const Options = struct {
-    mode: abi_types.PantoParseMode = .lenient,
+    mode: types.ParseMode = .lenient,
     recursive_message: bool = false,
     allow_bare_lf: bool = false,
     allow_missing_close_boundary: bool = false,
@@ -95,7 +94,6 @@ pub fn parseWithDetail(
     // initialize as leaf because we don't know the input type yet. This will be discovered later
     // by the parser.
     const doc = doclib.Document.create(allocator, .leaf) catch |e| return switch (e) {
-        error.AbiMismatch => Error.AbiMismatch,
         error.OutOfMemory => Error.OutOfMemory,
         else => Error.InvalidArgument,
     };
@@ -161,9 +159,9 @@ pub const Parser = struct {
     fn warnOrFail(
         self: *Parser,
         part: *const doclib.Part,
-        code: abi_types.PantoDiagCode,
+        code: types.DiagCode,
         fail_offset: usize,
-        span: abi_types.PantoSpan,
+        span: types.Span,
         message: []const u8,
     ) Error!void {
         if (self.opts.mode == .strict) {
@@ -215,7 +213,7 @@ pub const Parser = struct {
                 return self.fail(Error.LimitExceeded, base_offset + line.start, "max_header_bytes limit exceeded");
             }
 
-            const line_span = abi_types.PantoSpan{
+            const line_span = types.Span{
                 .offset = base_offset + line.start,
                 .len = line.next_pos - line.start,
                 .valid = true,
@@ -326,7 +324,7 @@ pub const Parser = struct {
                     // RFC 6532 Sections 3.5 & 3.7: message/global permits any CTE (including base64/quoted-printable).
                     // Only recurse into unencoded (identity CTE) message/global payloads; keep encoded ones as .leaf.
                     const cte = part.cte();
-                    if (self.opts.recursive_message and cte != .cte_base64 and cte != .cte_quoted_printable) {
+                    if (self.opts.recursive_message and cte != .base64 and cte != .quoted_printable) {
                         return self.parseMessageBody(part, body_base_offset, body_slice, depth);
                     }
                 }
@@ -537,7 +535,7 @@ pub const Parser = struct {
 
     fn checkCompositeCte(self: *Parser, part: *doclib.Part) Error!void {
         const cte = part.cte();
-        if (cte == .cte_base64 or cte == .cte_quoted_printable) {
+        if (cte == .base64 or cte == .quoted_printable) {
             if (self.opts.mode == .strict) {
                 return self.fail(Error.InvalidSyntax, part.header_span.offset, "composite entity cannot use base64 or quoted-printable CTE");
             }
@@ -615,7 +613,7 @@ pub const Parser = struct {
         }
 
         const content = bytes[pos..content_end];
-        const line_span = abi_types.PantoSpan{
+        const line_span = types.Span{
             .offset = base_offset + pos,
             .len = next_pos - pos,
             .valid = true,
@@ -729,7 +727,7 @@ test "Parser strict vs lenient diagnostics and DoS limits" {
     const doc_lenient = try parse(bare_lf_msg, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_lenient.destroy();
     try std.testing.expect(doc_lenient.diagnostics.items.len >= 1);
-    try std.testing.expectEqual(abi_types.PantoDiagCode.bare_lf, doc_lenient.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.bare_lf, doc_lenient.diagnostics.items[0].code);
 
     // Missing blank separator line / non-header line fails in strict, ends header block in lenient
     const malformed = "Subject: ok\r\nno blank line before body\r\n";
@@ -739,7 +737,7 @@ test "Parser strict vs lenient diagnostics and DoS limits" {
     try std.testing.expectEqual(@as(usize, 1), doc_mal.root.headers.items.len);
     try std.testing.expectEqualStrings("Subject", doc_mal.root.headers.items[0].name);
     try std.testing.expectEqualStrings("no blank line before body\r\n", doc_mal.root.bodyRaw());
-    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_mal.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.malformed_header, doc_mal.diagnostics.items[0].code);
 
     // Headerless plain text keeps entire content as body in lenient mode
     const headerless = "just body text\r\nsecond line\r\n";
@@ -747,7 +745,7 @@ test "Parser strict vs lenient diagnostics and DoS limits" {
     defer doc_hl.destroy();
     try std.testing.expectEqual(@as(usize, 0), doc_hl.root.headers.items.len);
     try std.testing.expectEqualStrings(headerless, doc_hl.root.bodyRaw());
-    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_hl.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.malformed_header, doc_hl.diagnostics.items[0].code);
 
     // DoS limits
     try std.testing.expectError(Error.LimitExceeded, parse(malformed, .{ .max_total_bytes = 5 }, true, std.testing.allocator));
@@ -787,7 +785,7 @@ test "Parser parses multipart with preamble, epilogue, nested multiparts, and su
     const doc = try parse(raw, .{ .mode = .strict }, false, std.testing.allocator);
     defer doc.destroy();
 
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, doc.root.kind);
     try std.testing.expectEqualStrings("outer", doc.root.boundary);
     try std.testing.expectEqualStrings("Preamble text", doc.root.preamble);
     try std.testing.expectEqualStrings("Epilogue text", doc.root.epilogue);
@@ -795,14 +793,14 @@ test "Parser parses multipart with preamble, epilogue, nested multiparts, and su
     try std.testing.expect(!doc.root.dirty);
 
     const alt = doc.root.children.items[0];
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, alt.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, alt.kind);
     try std.testing.expectEqualStrings("inner", alt.boundary);
     try std.testing.expectEqual(@as(usize, 2), alt.children.items.len);
     try std.testing.expectEqualStrings("plain body", alt.children.items[0].bodyRaw());
     try std.testing.expectEqualStrings("<p>html</p>", alt.children.items[1].bodyRaw());
 
     const att = doc.root.children.items[1];
-    try std.testing.expectEqual(abi_types.PantoPartKind.leaf, att.kind);
+    try std.testing.expectEqual(types.PartKind.leaf, att.kind);
     try std.testing.expectEqualStrings("YWJj", att.bodyRaw());
 
     // 1. Byte-for-byte lossless round-trip
@@ -812,7 +810,7 @@ test "Parser parses multipart with preamble, epilogue, nested multiparts, and su
     try std.testing.expectEqualStrings(raw, sink1.written());
 
     // 2. Surgical edit on inner plain leaf preserves sibling HTML's weird spacing & outer attachment verbatim
-    try alt.children.items[0].setBodyRaw("UPDATED", .cte_7bit);
+    try alt.children.items[0].setBodyRaw("UPDATED", .seven_bit);
     var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink2.deinit();
     try serializerlib.Serializer.writeDoc(doc, .{}, &sink2.writer);
@@ -833,12 +831,12 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
     // recursive_message = false -> stays leaf
     const doc_leaf = try parse(rfc822_msg, .{ .recursive_message = false }, true, std.testing.allocator);
     defer doc_leaf.destroy();
-    try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc_leaf.root.kind);
+    try std.testing.expectEqual(types.PartKind.leaf, doc_leaf.root.kind);
 
     // recursive_message = true -> promoted to .message with 1 child
     const doc_msg = try parse(rfc822_msg, .{ .recursive_message = true }, true, std.testing.allocator);
     defer doc_msg.destroy();
-    try std.testing.expectEqual(abi_types.PantoPartKind.message, doc_msg.root.kind);
+    try std.testing.expectEqual(types.PartKind.message, doc_msg.root.kind);
     try std.testing.expectEqual(@as(usize, 1), doc_msg.root.children.items.len);
     try std.testing.expectEqualStrings("hello inner", doc_msg.root.children.items[0].bodyRaw());
 
@@ -861,7 +859,7 @@ test "Parser handles message/rfc822, missing closing boundary, max_depth, and ma
     defer doc_trunc_lenient.destroy();
     try std.testing.expectEqual(@as(usize, 1), doc_trunc_lenient.root.children.items.len);
     try std.testing.expectEqual(@as(usize, 1), doc_trunc_lenient.diagnostics.items.len);
-    try std.testing.expectEqual(abi_types.PantoDiagCode.missing_closing_boundary, doc_trunc_lenient.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.missing_closing_boundary, doc_trunc_lenient.diagnostics.items[0].code);
 
     // max_depth and max_parts DoS limits
     const deep_msg =
@@ -888,8 +886,8 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "U3ViamVjdDogY2Fmw6kNCg0KaGk=";
     const doc_global = try parse(global_b64, .{ .mode = .strict, .recursive_message = true }, true, std.testing.allocator);
     defer doc_global.destroy();
-    try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc_global.root.kind);
-    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, doc_global.root.cte());
+    try std.testing.expectEqual(types.PartKind.leaf, doc_global.root.kind);
+    try std.testing.expectEqual(types.CTE.base64, doc_global.root.cte());
     try std.testing.expect(validatelib.validateDoc(doc_global, null, null).err == null);
 
     // message/rfc822 with base64 is still forbidden per RFC 2045 §6.4 even with recursive_message = false
@@ -910,7 +908,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
     const doc_nul = try parse(folded_nul, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_nul.destroy();
     try std.testing.expect(doc_nul.diagnostics.items.len >= 1);
-    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_nul.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.malformed_header, doc_nul.diagnostics.items[0].code);
 
     // 3. RFC 2045 §5.1 & RFC 2046 §5.1.1: comments in Content-Type + preamble blank line preserved on dirty write
     const comment_mp =
@@ -926,11 +924,11 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "--real--";
     const doc_mp = try parse(comment_mp, .{ .mode = .strict }, false, std.testing.allocator);
     defer doc_mp.destroy();
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc_mp.root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, doc_mp.root.kind);
     try std.testing.expectEqualStrings("real", doc_mp.root.boundary);
     try std.testing.expectEqualStrings("Preamble line\r\n", doc_mp.root.preamble);
     try std.testing.expectEqual(@as(usize, 1), doc_mp.root.children.items.len);
-    try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, doc_mp.root.children.items[0].cte());
+    try std.testing.expectEqual(types.CTE.base64, doc_mp.root.children.items[0].cte());
 
     // Mutate root header -> dirty serialize must still keep the blank line after "Preamble line\r\n"
     try doc_mp.root.addHeader("X-Test", "1");
@@ -953,10 +951,10 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
         "--dig--";
     const doc_dig = try parse(digest, .{ .mode = .strict, .recursive_message = true }, true, std.testing.allocator);
     defer doc_dig.destroy();
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc_dig.root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, doc_dig.root.kind);
     try std.testing.expectEqual(@as(usize, 1), doc_dig.root.children.items.len);
     const dig_child = doc_dig.root.children.items[0];
-    try std.testing.expectEqual(abi_types.PantoPartKind.message, dig_child.kind);
+    try std.testing.expectEqual(types.PartKind.message, dig_child.kind);
     try std.testing.expectEqual(@as(usize, 1), dig_child.children.items.len);
     try std.testing.expectEqualStrings("Digest item body", dig_child.children.items[0].bodyRaw());
 
@@ -972,7 +970,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
     const doc_bad_b = try parse(bad_b, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_bad_b.destroy();
     try std.testing.expect(doc_bad_b.diagnostics.items.len >= 1);
-    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_bad_b.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.malformed_header, doc_bad_b.diagnostics.items[0].code);
 }
 
 test "fuzz Parser, Validator, and Lossless Round-Trip" {
@@ -1053,7 +1051,7 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     const doc_ct = try parse(dup_ct, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_ct.destroy();
     try std.testing.expect(doc_ct.diagnostics.items.len >= 1);
-    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_ct.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.malformed_header, doc_ct.diagnostics.items[0].code);
     try std.testing.expectEqual(@as(?validatelib.Error, validatelib.Error.InvalidHeader), validatelib.validateDoc(doc_ct, null, null).err);
 
     // 2. Duplicate Content-Transfer-Encoding must fail in strict mode, warn in lenient mode, and fail validateDoc
@@ -1069,7 +1067,7 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     const doc_cte = try parse(dup_cte, .{ .mode = .lenient }, true, std.testing.allocator);
     defer doc_cte.destroy();
     try std.testing.expect(doc_cte.diagnostics.items.len >= 1);
-    try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_cte.diagnostics.items[0].code);
+    try std.testing.expectEqual(types.DiagCode.malformed_header, doc_cte.diagnostics.items[0].code);
     try std.testing.expectEqual(@as(?validatelib.Error, validatelib.Error.InvalidHeader), validatelib.validateDoc(doc_cte, null, null).err);
 
     // 3. Serializer must not leave a stale colliding boundary on a duplicate Content-Type header
@@ -1080,7 +1078,7 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     try doc_mp.root.setBoundary("collide");
 
     const child = try doc_mp.createPart(.leaf);
-    try child.setBodyRaw("body with --collide inside", .cte_7bit);
+    try child.setBodyRaw("body with --collide inside", .seven_bit);
     try doc_mp.root.insertChild(0, child);
 
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1108,7 +1106,7 @@ test "VULN-03: quoted-pair unescaping in multipart boundary parameter" {
     const doc = try parse(msg, .{ .mode = .strict }, true, std.testing.allocator);
     defer doc.destroy();
 
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, doc.root.kind);
     try std.testing.expectEqualStrings("abc:def", doc.root.boundary);
     try std.testing.expectEqual(@as(usize, 1), doc.root.children.items.len);
     try std.testing.expectEqualStrings("attached payload", doc.root.children.items[0].bodyRaw());
@@ -1141,7 +1139,7 @@ test "VULN-04: header parameter and control-byte injection on dirty/canonical se
     defer doc_b.destroy();
 
     // Mutate child to force non-fast-path multipart serialization.
-    try doc_b.root.children.items[0].setBodyRaw("updated", .cte_7bit);
+    try doc_b.root.children.items[0].setBodyRaw("updated", .seven_bit);
 
     // Without regeneration: must fail pre-flight with InvalidSyntax and 0 bytes written.
     var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1189,7 +1187,7 @@ test "Parser and Serializer handle RFC 2231 boundary*= parameter" {
     const doc = try parse(raw, .{ .mode = .strict }, false, std.testing.allocator);
     defer doc.destroy();
 
-    try std.testing.expectEqual(abi_types.PantoPartKind.multipart, doc.root.kind);
+    try std.testing.expectEqual(types.PartKind.multipart, doc.root.kind);
     try std.testing.expectEqualStrings("EeQfGwPcQSOJBaQU", doc.root.boundary);
     try std.testing.expectEqual(@as(usize, 1), doc.root.children.items.len);
     try std.testing.expectEqualStrings("signed text", doc.root.children.items[0].bodyRaw());
