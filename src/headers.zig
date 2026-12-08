@@ -5,7 +5,7 @@
 //! slice unchanged when no transformation is needed.
 
 const std = @import("std");
-const abi_types = @import("abi_types.zig");
+const types = @import("types.zig");
 
 pub const Error = error{
     InvalidHeader,
@@ -21,7 +21,7 @@ pub const Header = struct {
     name: []const u8,
     raw_value: []const u8,
     value: []const u8,
-    span: abi_types.PantoSpan = .{ .offset = 0, .len = 0, .valid = false },
+    span: types.Span = .invalid,
     is_dirty: bool = true,
 
     /// Validates a header field name against RFC 5322 Section 3.6.8 `ftext`

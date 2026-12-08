@@ -14,7 +14,7 @@
 const std = @import("std");
 const doclib = @import("doc.zig");
 const headerslib = @import("headers.zig");
-const abi_types = @import("abi_types.zig");
+const types = @import("types.zig");
 const ctelib = @import("cte.zig");
 
 pub const Error = error{
@@ -36,13 +36,12 @@ pub const Options = struct {
     canonicalize: bool = false,
     ensure_mime_version: bool = false,
     regenerate_colliding_boundary: bool = false,
-    line_ending: abi_types.PantoLineEnding = .preserve,
+    line_ending: types.LineEnding = .preserve,
 
     fn eol(self: Options) []const u8 {
         return switch (self.line_ending) {
             .preserve, .crlf => "\r\n",
             .lf => "\n",
-            _ => "\r\n",
         };
     }
 };
@@ -134,7 +133,7 @@ pub const Serializer = struct {
         const is_restricted_composite = (part.kind == .multipart or part.kind == .message or part.isMessageRfc822()) and !part.isMessageGlobal();
         if (is_restricted_composite) {
             const cte = part.cte();
-            if (cte == .cte_base64 or cte == .cte_quoted_printable) {
+            if (cte == .base64 or cte == .quoted_printable) {
                 return Error.EncodingViolation;
             }
         }
@@ -177,7 +176,6 @@ pub const Serializer = struct {
                 try validateHeaders(part, resolved, opts, is_root);
                 try bmap.put(part, resolved);
             },
-            _ => return Error.InvalidState,
         }
     }
 
@@ -302,7 +300,6 @@ pub const Serializer = struct {
                     try w.writeAll(close_eol);
                 }
             },
-            _ => return Error.InvalidState,
         }
     }
 
@@ -606,7 +603,7 @@ test "Serializer writes leaf parts with CTE encoding, line endings, and ensure_m
     defer doc.destroy();
 
     try doc.root.addHeader("Content-Type", "text/plain; charset=utf-8");
-    try doc.root.setBodyDecoded("foobar", .cte_base64);
+    try doc.root.setBodyDecoded("foobar", .base64);
 
     // Default CRLF + ensure_mime_version
     var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -642,7 +639,7 @@ test "Serializer writes encapsulated message/rfc822 parts" {
 
     const inner = try doc.createPart(.leaf);
     try inner.addHeader("Subject", "Inner");
-    try inner.setBodyRaw("hello inner", .cte_7bit);
+    try inner.setBodyRaw("hello inner", .seven_bit);
     try doc.root.insertChild(0, inner);
 
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -708,12 +705,12 @@ test "Serializer writes multipart with explicit boundary, preamble, epilogue, an
 
     const p1 = try doc.createPart(.leaf);
     try p1.addHeader("Content-Type", "text/html");
-    try p1.setBodyRaw("<p>hi</p>", .cte_7bit);
+    try p1.setBodyRaw("<p>hi</p>", .seven_bit);
     try doc.root.insertChild(0, p1);
 
     const p2 = try doc.createPart(.leaf);
     try p2.addHeader("Content-Type", "application/octet-stream");
-    try p2.setBodyDecoded("abc", .cte_base64);
+    try p2.setBodyDecoded("abc", .base64);
     try doc.root.insertChild(1, p2);
 
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -748,7 +745,7 @@ test "Serializer detects boundary collision, auto-regenerates when enabled, and 
     try doc.root.setBoundary("collide");
 
     const child = try doc.createPart(.leaf);
-    try child.setBodyRaw("contains --collide inside body", .cte_7bit);
+    try child.setBodyRaw("contains --collide inside body", .seven_bit);
     try doc.root.insertChild(0, child);
 
     // Without regenerate_colliding_boundary -> fails pre-flight with 0 bytes written
@@ -782,7 +779,7 @@ test "Serializer auto-generates distinct boundaries for nested multiparts" {
 
     const plain = try doc.createPart(.leaf);
     try plain.addHeader("Content-Type", "text/plain");
-    try plain.setBodyRaw("hello", .cte_7bit);
+    try plain.setBodyRaw("hello", .seven_bit);
     try inner.insertChild(0, plain);
 
     try doc.root.insertChild(0, inner);
@@ -904,7 +901,7 @@ test "Serializer handles deep nested multiparts (depth=64) without exponential o
                     cur = next_mp;
                 } else {
                     const leaf = try doc.createPart(.leaf);
-                    try leaf.setBodyRaw("hello world", .cte_7bit);
+                    try leaf.setBodyRaw("hello world", .seven_bit);
                     try cur.insertChild(0, leaf);
                 }
             }
@@ -966,7 +963,7 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     const doc_b64 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc_b64.destroy();
     const raw_b64: [100]u8 = @splat('A');
-    try doc_b64.root.setBodyDecoded(&raw_b64, .cte_base64);
+    try doc_b64.root.setBodyDecoded(&raw_b64, .base64);
 
     var sink_b64: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_b64.deinit();
@@ -977,7 +974,7 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     const body_b64 = sink_b64.written()[sep_b64 + 2 ..];
     var dec_b64: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_b64.deinit();
-    try ctelib.decode(.cte_base64, body_b64, &dec_b64.writer);
+    try ctelib.decode(.base64, body_b64, &dec_b64.writer);
     try std.testing.expectEqualSlices(u8, &raw_b64, dec_b64.written());
 
     // 2. Quoted-printable (>76 chars + embedded CRLF) wraps with LF only and decodes identically
@@ -987,7 +984,7 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     @memset(raw_qp_buf[0..80], 'a');
     @memcpy(raw_qp_buf[80..], "\r\nsecond line");
     const raw_qp: []const u8 = &raw_qp_buf;
-    try doc_qp.root.setBodyDecoded(raw_qp, .cte_quoted_printable);
+    try doc_qp.root.setBodyDecoded(raw_qp, .quoted_printable);
 
     var sink_qp: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink_qp.deinit();
@@ -998,7 +995,7 @@ test "Serializer applies line_ending = .lf to encoded base64 and quoted-printabl
     const body_qp = sink_qp.written()[sep_qp + 2 ..];
     var dec_qp: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_qp.deinit();
-    try ctelib.decode(.cte_quoted_printable, body_qp, &dec_qp.writer);
+    try ctelib.decode(.quoted_printable, body_qp, &dec_qp.writer);
     try std.testing.expectEqualStrings(raw_qp, dec_qp.written());
 }
 
@@ -1015,7 +1012,7 @@ test "Serializer composite CTE rules match validator for message/global and mess
     const doc_rfc822 = try doclib.Document.create(std.testing.allocator, .leaf);
     defer doc_rfc822.destroy();
     try doc_rfc822.root.addHeader("Content-Type", "message/rfc822");
-    try doc_rfc822.root.setBodyRaw("YWJj", .cte_base64);
+    try doc_rfc822.root.setBodyRaw("YWJj", .base64);
     var disc2: std.Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_rfc822, .{}, &disc2.writer));
 }

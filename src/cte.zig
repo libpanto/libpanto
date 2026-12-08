@@ -5,7 +5,7 @@
 //! heap allocations.
 
 const std = @import("std");
-const types = @import("abi_types.zig");
+const types = @import("types.zig");
 
 const Error = error{
     UnsupportedEncoding,
@@ -27,7 +27,7 @@ pub const TextCteViolation = enum {
 /// fails before any bytes are written. For `base64` and `quoted-printable`,
 /// output is streamed incrementally, so partial bytes may already be written
 /// if `w` fails mid-stream.
-pub fn encode(cte: types.PantoCTE, input: []const u8, w: *std.Io.Writer) Error!void {
+pub fn encode(cte: types.CTE, input: []const u8, w: *std.Io.Writer) Error!void {
     return encodeWithEol(cte, input, "\r\n", w);
 }
 
@@ -35,55 +35,55 @@ pub fn encode(cte: types.PantoCTE, input: []const u8, w: *std.Io.Writer) Error!v
 /// wrapping in `base64` and `quoted-printable`. When `eol` is `"\n"`, hard CRLF
 /// bytes inside `quoted-printable` input are hex-escaped (`=0D=0A`) so the
 /// encoded output stays LF-only without altering the decoded payload.
-pub fn encodeWithEol(cte: types.PantoCTE, input: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
+pub fn encodeWithEol(cte: types.CTE, input: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
     switch (cte) {
-        .cte_auto => try encodeWithEol(selectAuto(input), input, eol, w),
-        .cte_binary => try w.writeAll(input),
-        .cte_7bit => {
+        .auto => try encodeWithEol(selectAuto(input), input, eol, w),
+        .binary => try w.writeAll(input),
+        .seven_bit => {
             if (findTextCteViolation(input, 0x7f) != null) {
                 return Error.EncodingViolation;
             }
             try w.writeAll(input);
         },
-        .cte_8bit => {
+        .eight_bit => {
             if (findTextCteViolation(input, 0xff) != null) {
                 return Error.EncodingViolation;
             }
             try w.writeAll(input);
         },
-        .cte_base64 => {
+        .base64 => {
             try encodeBase64(input, eol, w);
         },
-        .cte_quoted_printable => {
+        .quoted_printable => {
             try encodeQuotedPrintable(input, eol, w);
         },
-        else => return Error.UnsupportedEncoding,
+        .unknown => return Error.UnsupportedEncoding,
     }
 }
 
 /// Decodes `input` from `cte` and streams the result to `w`.
 /// `7bit` and `8bit` pass through verbatim without RFC validation, and
-/// `.cte_auto` is rejected with `UnsupportedEncoding`. For `base64` and
+/// `.auto` is rejected with `UnsupportedEncoding`. For `base64` and
 /// `quoted-printable`, partial bytes may already be written to `w` if
 /// `InvalidSyntax` or `WriteFailed` occurs mid-stream.
-pub fn decode(cte: types.PantoCTE, input: []const u8, w: *std.Io.Writer) Error!void {
+pub fn decode(cte: types.CTE, input: []const u8, w: *std.Io.Writer) Error!void {
     switch (cte) {
-        .cte_binary => try w.writeAll(input),
-        .cte_7bit => {
+        .binary => try w.writeAll(input),
+        .seven_bit => {
             // When decoding 7bit, contents pass through verbatim even if not strictly RFC-compliant.
             try w.writeAll(input);
         },
-        .cte_8bit => {
+        .eight_bit => {
             // When decoding 8bit, contents pass through verbatim even if not strictly RFC-compliant.
             try w.writeAll(input);
         },
-        .cte_base64 => {
+        .base64 => {
             try decodeBase64(input, w);
         },
-        .cte_quoted_printable => {
+        .quoted_printable => {
             try decodeQuotedPrintable(input, w);
         },
-        else => return Error.UnsupportedEncoding,
+        .auto, .unknown => return Error.UnsupportedEncoding,
     }
 }
 
@@ -95,7 +95,7 @@ pub fn decode(cte: types.PantoCTE, input: []const u8, w: *std.Io.Writer) Error!v
 /// - NUL byte present: use base64.
 /// - Valid 7bit (no NUL, no bytes > 0x7F, no bare CR/LF, and lines <= 998): use 7bit.
 /// - Otherwise compare estimated encoded sizes of quoted-printable and base64; prefer the smaller one.
-pub fn selectAuto(input: []const u8) types.PantoCTE {
+pub fn selectAuto(input: []const u8) types.CTE {
     var valid_7bit = true;
     var line_len: usize = 0;
     var escaped: usize = 0;
@@ -105,7 +105,7 @@ pub fn selectAuto(input: []const u8) types.PantoCTE {
         const b = input[i];
 
         if (b == 0) {
-            return .cte_base64;
+            return .base64;
         }
 
         if (b == '\r') {
@@ -145,16 +145,16 @@ pub fn selectAuto(input: []const u8) types.PantoCTE {
     }
 
     if (valid_7bit) {
-        return .cte_7bit;
+        return .seven_bit;
     }
 
     // QP size ~= len + 2*escaped; Base64 size ~= 4/3 * len.
     // len + 2*escaped <= 4/3 * len  <=>  6 * escaped <= len.
     if (escaped <= input.len / 6) {
-        return .cte_quoted_printable;
+        return .quoted_printable;
     }
 
-    return .cte_base64;
+    return .base64;
 }
 
 fn encodeQuotedPrintable(input: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
@@ -439,12 +439,12 @@ test "cte binary encode and decode pass through arbitrary bytes" {
 
     var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer enc_sink.deinit();
-    try encode(.cte_binary, &payload, &enc_sink.writer);
+    try encode(.binary, &payload, &enc_sink.writer);
     try std.testing.expectEqualSlices(u8, &payload, enc_sink.written());
 
     var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_sink.deinit();
-    try decode(.cte_binary, enc_sink.written(), &dec_sink.writer);
+    try decode(.binary, enc_sink.written(), &dec_sink.writer);
     try std.testing.expectEqualSlices(u8, &payload, dec_sink.written());
 }
 
@@ -453,18 +453,18 @@ test "cte binary handles empty input, writer errors, and unknown CTE" {
     defer sink.deinit();
 
     // Empty input succeeds with 0 bytes written
-    try encode(.cte_binary, "", &sink.writer);
-    try decode(.cte_binary, "", &sink.writer);
+    try encode(.binary, "", &sink.writer);
+    try decode(.binary, "", &sink.writer);
     try std.testing.expectEqual(@as(usize, 0), sink.written().len);
 
     // Unknown / unsupported CTE returns UnsupportedEncoding
-    const unknown: types.PantoCTE = @fromBackingInt(@intCast(99));
-    try std.testing.expectError(Error.UnsupportedEncoding, encode(.cte_unknown, "abc", &sink.writer));
-    try std.testing.expectError(Error.UnsupportedEncoding, decode(unknown, "abc", &sink.writer));
+    try std.testing.expectError(Error.UnsupportedEncoding, encode(.unknown, "abc", &sink.writer));
+    try std.testing.expectError(Error.UnsupportedEncoding, decode(.auto, "abc", &sink.writer));
+    try std.testing.expectError(Error.UnsupportedEncoding, decode(.unknown, "abc", &sink.writer));
 
     // Writer failure propagates WriteFailed
     var fail_w: std.Io.Writer = .failing;
-    try std.testing.expectError(Error.WriteFailed, encode(.cte_binary, "abc", &fail_w));
+    try std.testing.expectError(Error.WriteFailed, encode(.binary, "abc", &fail_w));
 }
 
 test "cte 7bit encode validates bytes, CRLF, and 998-octet line limit" {
@@ -472,7 +472,7 @@ test "cte 7bit encode validates bytes, CRLF, and 998-octet line limit" {
     defer sink.deinit();
 
     // Valid 7bit ASCII with CRLF
-    try encode(.cte_7bit, "Hello, world!\r\nSecond line\r\n", &sink.writer);
+    try encode(.seven_bit, "Hello, world!\r\nSecond line\r\n", &sink.writer);
     try std.testing.expectEqualStrings("Hello, world!\r\nSecond line\r\n", sink.written());
 
     // Exact 998-octet line succeeds
@@ -482,21 +482,21 @@ test "cte 7bit encode validates bytes, CRLF, and 998-octet line limit" {
     ok_line[999] = '\n';
     @memcpy(ok_line[1000..1003], "end");
     sink.clearRetainingCapacity();
-    try encode(.cte_7bit, &ok_line, &sink.writer);
+    try encode(.seven_bit, &ok_line, &sink.writer);
     try std.testing.expectEqualSlices(u8, &ok_line, sink.written());
 
     // 999-octet line fails before writing any bytes
     var long_line: [999]u8 = @splat('a');
     sink.clearRetainingCapacity();
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, &long_line, &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.seven_bit, &long_line, &sink.writer));
     try std.testing.expectEqual(@as(usize, 0), sink.written().len);
 
     // Rejects NUL, high bytes (> 0x7F), bare CR, trailing CR, and bare LF
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\x00b", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "caf\xc3\xa9", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\rb", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "abc\r", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_7bit, "a\nb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.seven_bit, "a\x00b", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.seven_bit, "caf\xc3\xa9", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.seven_bit, "a\rb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.seven_bit, "abc\r", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.seven_bit, "a\nb", &sink.writer));
 }
 
 test "cte 8bit encode allows high bytes but rejects NUL, bare CR/LF, and >998 lines" {
@@ -505,15 +505,15 @@ test "cte 8bit encode allows high bytes but rejects NUL, bare CR/LF, and >998 li
 
     // Valid UTF-8 / 8bit with CRLF
     const utf8_msg = "caf\xc3\xa9\r\n\xff\x80\r\n";
-    try encode(.cte_8bit, utf8_msg, &sink.writer);
+    try encode(.eight_bit, utf8_msg, &sink.writer);
     try std.testing.expectEqualSlices(u8, utf8_msg, sink.written());
 
     // Still rejects NUL, bare CR, bare LF, and >998-octet lines
     var long_line: [999]u8 = @splat(0x80);
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\x00b", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\rb", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, "a\nb", &sink.writer));
-    try std.testing.expectError(Error.EncodingViolation, encode(.cte_8bit, &long_line, &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.eight_bit, "a\x00b", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.eight_bit, "a\rb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.eight_bit, "a\nb", &sink.writer));
+    try std.testing.expectError(Error.EncodingViolation, encode(.eight_bit, &long_line, &sink.writer));
 }
 
 test "cte 7bit and 8bit decode pass through verbatim" {
@@ -521,12 +521,12 @@ test "cte 7bit and 8bit decode pass through verbatim" {
 
     var sink7: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink7.deinit();
-    try decode(.cte_7bit, non_rfc, &sink7.writer);
+    try decode(.seven_bit, non_rfc, &sink7.writer);
     try std.testing.expectEqualSlices(u8, non_rfc, sink7.written());
 
     var sink8: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink8.deinit();
-    try decode(.cte_8bit, non_rfc, &sink8.writer);
+    try decode(.eight_bit, non_rfc, &sink8.writer);
     try std.testing.expectEqualSlices(u8, non_rfc, sink8.written());
 }
 
@@ -544,7 +544,7 @@ test "cte base64 encode RFC vectors and 76-column CRLF wrapping" {
     inline for (cases) |tc| {
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        try encode(.cte_base64, tc[0], &sink.writer);
+        try encode(.base64, tc[0], &sink.writer);
         try std.testing.expectEqualStrings(tc[1], sink.written());
     }
 
@@ -552,7 +552,7 @@ test "cte base64 encode RFC vectors and 76-column CRLF wrapping" {
     const exact57: [57]u8 = @splat('A');
     var sink57: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink57.deinit();
-    try encode(.cte_base64, &exact57, &sink57.writer);
+    try encode(.base64, &exact57, &sink57.writer);
     try std.testing.expectEqual(@as(usize, 76), sink57.written().len);
     try std.testing.expect(std.mem.indexOf(u8, sink57.written(), "\r\n") == null);
 
@@ -560,7 +560,7 @@ test "cte base64 encode RFC vectors and 76-column CRLF wrapping" {
     const over57: [58]u8 = @splat('A');
     var sink58: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink58.deinit();
-    try encode(.cte_base64, &over57, &sink58.writer);
+    try encode(.base64, &over57, &sink58.writer);
     try std.testing.expectEqual(@as(usize, 76 + 2 + 4), sink58.written().len);
     try std.testing.expectEqualStrings("\r\n", sink58.written()[76..78]);
     try std.testing.expectEqualStrings("QQ==", sink58.written()[78..82]);
@@ -570,13 +570,13 @@ test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and r
     // Whitespace-laden MIME base64 decodes cleanly
     var ws_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer ws_sink.deinit();
-    try decode(.cte_base64, "  Zm9v\r\n\tYmFy \n", &ws_sink.writer);
+    try decode(.base64, "  Zm9v\r\n\tYmFy \n", &ws_sink.writer);
     try std.testing.expectEqualStrings("foobar", ws_sink.written());
 
     // Whitespace-only input decodes to empty
     var empty_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer empty_sink.deinit();
-    try decode(.cte_base64, " \r\n\t ", &empty_sink.writer);
+    try decode(.base64, " \r\n\t ", &empty_sink.writer);
     try std.testing.expectEqual(@as(usize, 0), empty_sink.written().len);
 
     // Multi-chunk round-trip (>4096 base64 chars, covering all 256 byte values)
@@ -587,12 +587,12 @@ test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and r
 
     var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer enc_sink.deinit();
-    try encode(.cte_base64, &payload, &enc_sink.writer);
+    try encode(.base64, &payload, &enc_sink.writer);
     try std.testing.expect(enc_sink.written().len > 4096);
 
     var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_sink.deinit();
-    try decode(.cte_base64, enc_sink.written(), &dec_sink.writer);
+    try decode(.base64, enc_sink.written(), &dec_sink.writer);
     try std.testing.expectEqualSlices(u8, &payload, dec_sink.written());
 
     // Invalid base64 inputs -> Error.InvalidSyntax
@@ -606,7 +606,7 @@ test "cte base64 decode strips whitespace, handles multi-chunk round-trip, and r
     };
     for (bad_inputs) |bad| {
         var discarding: std.Io.Writer.Discarding = .init(&.{});
-        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_base64, bad, &discarding.writer));
+        try std.testing.expectError(Error.InvalidSyntax, decode(.base64, bad, &discarding.writer));
     }
 }
 
@@ -628,7 +628,7 @@ test "cte quoted-printable decode handles hex, soft line breaks, trailing whites
     inline for (cases) |tc| {
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        try decode(.cte_quoted_printable, tc[0], &sink.writer);
+        try decode(.quoted_printable, tc[0], &sink.writer);
         try std.testing.expectEqualSlices(u8, tc[1], sink.written());
     }
 
@@ -641,7 +641,7 @@ test "cte quoted-printable decode handles hex, soft line breaks, trailing whites
     };
     for (bad_inputs) |bad| {
         var discarding: std.Io.Writer.Discarding = .init(&.{});
-        try std.testing.expectError(Error.InvalidSyntax, decode(.cte_quoted_printable, bad, &discarding.writer));
+        try std.testing.expectError(Error.InvalidSyntax, decode(.quoted_printable, bad, &discarding.writer));
     }
 }
 
@@ -660,7 +660,7 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
     inline for (cases) |tc| {
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        try encode(.cte_quoted_printable, tc[0], &sink.writer);
+        try encode(.quoted_printable, tc[0], &sink.writer);
         try std.testing.expectEqualStrings(tc[1], sink.written());
     }
 
@@ -668,7 +668,7 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
     const exact76: [76]u8 = @splat('a');
     var sink76: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink76.deinit();
-    try encode(.cte_quoted_printable, &exact76, &sink76.writer);
+    try encode(.quoted_printable, &exact76, &sink76.writer);
     try std.testing.expectEqual(@as(usize, 76), sink76.written().len);
     try std.testing.expect(std.mem.indexOf(u8, sink76.written(), "=\r\n") == null);
 
@@ -676,7 +676,7 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
     const over76: [77]u8 = @splat('a');
     var sink77: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink77.deinit();
-    try encode(.cte_quoted_printable, &over76, &sink77.writer);
+    try encode(.quoted_printable, &over76, &sink77.writer);
     try std.testing.expectEqual(@as(usize, 75 + 3 + 2), sink77.written().len);
     try std.testing.expectEqualStrings("=\r\n", sink77.written()[75..78]);
 
@@ -685,7 +685,7 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
     split_in[74] = '=';
     var split_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer split_sink.deinit();
-    try encode(.cte_quoted_printable, &split_in, &split_sink.writer);
+    try encode(.quoted_printable, &split_in, &split_sink.writer);
     try std.testing.expectEqualStrings("=\r\n=3D", split_sink.written()[74..]);
 
     // Full 256-byte binary payload round-trips byte-for-byte with every line <= 76 chars
@@ -696,7 +696,7 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
 
     var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer enc_sink.deinit();
-    try encode(.cte_quoted_printable, &all_bytes, &enc_sink.writer);
+    try encode(.quoted_printable, &all_bytes, &enc_sink.writer);
 
     var lines = std.mem.splitSequence(u8, enc_sink.written(), "\r\n");
     while (lines.next()) |line| {
@@ -705,7 +705,7 @@ test "cte quoted-printable encode follows RFC 2045 and round-trips arbitrary bin
 
     var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer dec_sink.deinit();
-    try decode(.cte_quoted_printable, enc_sink.written(), &dec_sink.writer);
+    try decode(.quoted_printable, enc_sink.written(), &dec_sink.writer);
     try std.testing.expectEqualSlices(u8, &all_bytes, dec_sink.written());
 }
 
@@ -720,7 +720,7 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
 
     var rfc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer rfc_sink.deinit();
-    try decode(.cte_quoted_printable, rfc_encoded, &rfc_sink.writer);
+    try decode(.quoted_printable, rfc_encoded, &rfc_sink.writer);
     try std.testing.expectEqualStrings(rfc_expected, rfc_sink.written());
 
     // RFC 2045 §6.7 Rule #1 (form feed =0C, equals =3D) & Rule #4 (=0D, =0A, =0A=0D, =0D=0A)
@@ -739,14 +739,14 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
     inline for (rule_decode_cases) |tc| {
         var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sink.deinit();
-        try decode(.cte_quoted_printable, tc[0], &sink.writer);
+        try decode(.quoted_printable, tc[0], &sink.writer);
         try std.testing.expectEqualSlices(u8, tc[1], sink.written());
     }
 
     // RFC 2045 §6.7 Rule #2 boundary octets: 32(' '), 33('!'), 60('<'), 61('='), 62('>'), 126('~'), 127(DEL)
     var b_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer b_sink.deinit();
-    try encode(.cte_quoted_printable, "\x0C !<= >~\x7F", &b_sink.writer);
+    try encode(.quoted_printable, "\x0C !<= >~\x7F", &b_sink.writer);
     try std.testing.expectEqualStrings("=0C !<=3D >~=7F", b_sink.written());
 
     // Large payload (>4096 encoded bytes) exercising encoder's 4 KiB stack buffer flush
@@ -764,7 +764,7 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
 
     var large_enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer large_enc_sink.deinit();
-    try encode(.cte_quoted_printable, &large_in, &large_enc_sink.writer);
+    try encode(.quoted_printable, &large_in, &large_enc_sink.writer);
     try std.testing.expect(large_enc_sink.written().len > 4096);
 
     var enc_lines = std.mem.splitSequence(u8, large_enc_sink.written(), "\r\n");
@@ -774,27 +774,27 @@ test "cte quoted-printable RFC 2045 section 6.7 examples and edge cases" {
 
     var large_dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer large_dec_sink.deinit();
-    try decode(.cte_quoted_printable, large_enc_sink.written(), &large_dec_sink.writer);
+    try decode(.quoted_printable, large_enc_sink.written(), &large_dec_sink.writer);
     try std.testing.expectEqualSlices(u8, &large_in, large_dec_sink.written());
 }
 
 test "cte selectAuto picks 7bit, quoted-printable, or base64" {
     // Empty and valid 7bit ASCII with CRLF -> cte_7bit
-    try std.testing.expectEqual(types.PantoCTE.cte_7bit, selectAuto(""));
-    try std.testing.expectEqual(types.PantoCTE.cte_7bit, selectAuto("Hello, world!\r\nSecond line.\r\n"));
+    try std.testing.expectEqual(types.CTE.seven_bit, selectAuto(""));
+    try std.testing.expectEqual(types.CTE.seven_bit, selectAuto("Hello, world!\r\nSecond line.\r\n"));
 
     // Unix LF text, mostly-ASCII UTF-8, and >998-char ASCII lines -> cte_quoted_printable
-    try std.testing.expectEqual(types.PantoCTE.cte_quoted_printable, selectAuto("Hello, world!\nSecond line.\n"));
-    try std.testing.expectEqual(types.PantoCTE.cte_quoted_printable, selectAuto("<html><body>Caf\xc3\xa9 menu</body></html>\r\n"));
+    try std.testing.expectEqual(types.CTE.quoted_printable, selectAuto("Hello, world!\nSecond line.\n"));
+    try std.testing.expectEqual(types.CTE.quoted_printable, selectAuto("<html><body>Caf\xc3\xa9 menu</body></html>\r\n"));
     const long_ascii: [1000]u8 = @splat('a');
-    try std.testing.expectEqual(types.PantoCTE.cte_quoted_printable, selectAuto(&long_ascii));
+    try std.testing.expectEqual(types.CTE.quoted_printable, selectAuto(&long_ascii));
 
     // Binary with NUL or dense non-ASCII bytes -> cte_base64
-    try std.testing.expectEqual(types.PantoCTE.cte_base64, selectAuto("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+    try std.testing.expectEqual(types.CTE.base64, selectAuto("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
     const dense_binary: [64]u8 = @splat(0xFF);
-    try std.testing.expectEqual(types.PantoCTE.cte_base64, selectAuto(&dense_binary));
+    try std.testing.expectEqual(types.CTE.base64, selectAuto(&dense_binary));
 
-    // encode(.cte_auto, ...) round-trips with decode(selectAuto(...), ...)
+    // encode(.auto, ...) round-trips with decode(selectAuto(...), ...)
     const samples = [_][]const u8{
         "Plain 7bit\r\n",
         "Mostly ASCII with caf\xc3\xa9 and unix\nnewline",
@@ -804,7 +804,7 @@ test "cte selectAuto picks 7bit, quoted-printable, or base64" {
         const chosen = selectAuto(sample);
         var enc_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer enc_sink.deinit();
-        try encode(.cte_auto, sample, &enc_sink.writer);
+        try encode(.auto, sample, &enc_sink.writer);
 
         var dec_sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer dec_sink.deinit();
@@ -821,8 +821,8 @@ test "fuzz cte base64, quoted-printable, and auto encode/decode round-trip" {
 
             // Arbitrary decode must never panic
             var discarding: std.Io.Writer.Discarding = .init(&.{});
-            decode(.cte_base64, input, &discarding.writer) catch {};
-            decode(.cte_quoted_printable, input, &discarding.writer) catch {};
+            decode(.base64, input, &discarding.writer) catch {};
+            decode(.quoted_printable, input, &discarding.writer) catch {};
 
             var enc: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer enc.deinit();
@@ -830,22 +830,22 @@ test "fuzz cte base64, quoted-printable, and auto encode/decode round-trip" {
             defer dec.deinit();
 
             // Base64 encode -> decode must round-trip identically
-            try encode(.cte_base64, input, &enc.writer);
-            try decode(.cte_base64, enc.written(), &dec.writer);
+            try encode(.base64, input, &enc.writer);
+            try decode(.base64, enc.written(), &dec.writer);
             try std.testing.expectEqualSlices(u8, input, dec.written());
 
             // Quoted-printable encode -> decode must round-trip identically
             enc.clearRetainingCapacity();
             dec.clearRetainingCapacity();
-            try encode(.cte_quoted_printable, input, &enc.writer);
-            try decode(.cte_quoted_printable, enc.written(), &dec.writer);
+            try encode(.quoted_printable, input, &enc.writer);
+            try decode(.quoted_printable, enc.written(), &dec.writer);
             try std.testing.expectEqualSlices(u8, input, dec.written());
 
             // Auto encode -> decode must round-trip identically
             enc.clearRetainingCapacity();
             dec.clearRetainingCapacity();
             const chosen = selectAuto(input);
-            try encode(.cte_auto, input, &enc.writer);
+            try encode(.auto, input, &enc.writer);
             try decode(chosen, enc.written(), &dec.writer);
             try std.testing.expectEqualSlices(u8, input, dec.written());
         }

@@ -1,0 +1,64 @@
+//! Core Zig domain types shared across libpanto modules.
+//!
+//! All enums here are closed Zig enums so internal code and Zig callers get
+//! exhaustive `switch` checking. Open `enum(u32)` and `extern struct` C ABI
+//! counterparts live in `abi_types.zig` and convert at the `abi.zig` boundary.
+
+pub const CTE = enum {
+    auto,
+    seven_bit,
+    eight_bit,
+    binary,
+    quoted_printable,
+    base64,
+    unknown,
+};
+
+pub const PartKind = enum {
+    leaf,
+    multipart,
+    message,
+};
+
+pub const LineEnding = enum {
+    preserve,
+    crlf,
+    lf,
+};
+
+pub const ParseMode = enum {
+    lenient,
+    strict,
+};
+
+pub const DiagSeverity = enum {
+    info,
+    warning,
+    err,
+};
+
+pub const DiagCode = enum {
+    none,
+    missing_mime_version,
+    missing_closing_boundary,
+    line_too_long,
+    bare_lf,
+    bare_cr,
+    illegal_composite_cte,
+    unknown_cte,
+    malformed_header,
+    duplicate_content_id,
+    boundary_collision,
+    missing_related_type,
+    truncated_part,
+    invalid_base64,
+    invalid_quoted_printable,
+};
+
+pub const Span = struct {
+    offset: usize = 0,
+    len: usize = 0,
+    valid: bool = false,
+
+    pub const invalid: Span = .{};
+};

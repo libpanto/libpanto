@@ -42,6 +42,46 @@ pub const PantoError = types.PantoError;
 pub const PantoAllocator = types.PantoAllocator;
 pub const PantoWriter = types.PantoWriter;
 
+fn docToOpaque(d: *doclib.Document) *PantoDoc {
+    return @ptrCast(d);
+}
+
+fn docToOpaqueConst(d: *const doclib.Document) *const PantoDoc {
+    return @ptrCast(d);
+}
+
+fn docFromOpaque(ptr: *PantoDoc) *doclib.Document {
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn docFromOpaqueConst(ptr: *const PantoDoc) *const doclib.Document {
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn partToOpaque(p: *doclib.Part) *PantoPart {
+    return @ptrCast(p);
+}
+
+fn partToOpaqueConst(p: *const doclib.Part) *const PantoPart {
+    return @ptrCast(p);
+}
+
+fn partFromOpaque(ptr: *PantoPart) *doclib.Part {
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn partFromOpaqueConst(ptr: *const PantoPart) *const doclib.Part {
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn mapAllocError(err: ?*PantoError, e: alloclib.InitError) PantoStatus {
+    return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid allocator struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "allocator missing alloc/free callback"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+    };
+}
+
 export fn panto_version() [*:0]const u8 {
     return build_options.version_string.ptr;
 }
@@ -172,8 +212,9 @@ fn cteTransformToWriter(is_encode: bool, cte: PantoCTE, input: PantoSlice, write
         error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
+    const zig_cte = cte.toZig() orelse return setError(err, PantoStatus.err_unsupported_encoding, "unsupported encoding");
     const s = input.toSlice() orelse return setError(err, PantoStatus.err_invalid_arg, "input slice pointer cannot be null");
-    const res = if (is_encode) ctelib.encode(cte, s, &w.interface) else ctelib.decode(cte, s, &w.interface);
+    const res = if (is_encode) ctelib.encode(zig_cte, s, &w.interface) else ctelib.decode(zig_cte, s, &w.interface);
 
     if (res) |_| {
         return PantoStatus.ok;
@@ -213,14 +254,17 @@ export fn panto_doc_new(
     };
     out.* = null;
 
-    const backing = alloclib.BackingAllocator.init(allocator) catch |e| {
-        return mapDocError(err, e);
+    const zig_kind = root_kind.toZig() orelse {
+        return setError(err, .err_invalid_arg, "invalid argument");
     };
-    const doc = doclib.Document.create(backing.allocator(), root_kind) catch |e| {
+    const backing = alloclib.BackingAllocator.init(allocator) catch |e| {
+        return mapAllocError(err, e);
+    };
+    const doc = doclib.Document.create(backing.allocator(), zig_kind) catch |e| {
         backing.deinit();
         return mapDocError(err, e);
     };
-    out.* = doc.toOpaque();
+    out.* = docToOpaque(doc);
     return .ok;
 }
 
@@ -274,13 +318,13 @@ fn parseBytesImpl(
         .message = "",
     };
     const backing = alloclib.BackingAllocator.init(raw_allocator) catch |e| {
-        return mapParserError(err, e, detail);
+        return mapAllocError(err, e);
     };
     const doc = parserlib.parseWithDetail(bytes, parsed_opts, borrow, backing.allocator(), &detail) catch |e| {
         backing.deinit();
         return mapParserError(err, e, detail);
     };
-    out.* = doc.toOpaque();
+    out.* = docToOpaque(doc);
     return .ok;
 }
 
@@ -290,10 +334,7 @@ fn parseParseOptions(opts: ?*const PantoParseOptions) error{ AbiMismatch, Invali
         return error.AbiMismatch;
     }
 
-    switch (o.mode) {
-        .lenient, .strict => {},
-        _ => return error.InvalidArgument,
-    }
+    const mode = o.mode.toZig() orelse return error.InvalidArgument;
 
     const known_flags: u32 = PantoParseFlags.recursive_message |
         PantoParseFlags.allow_bare_lf |
@@ -306,7 +347,7 @@ fn parseParseOptions(opts: ?*const PantoParseOptions) error{ AbiMismatch, Invali
     // (not "unlimited", unlike internal `parser.Options`), because C callers
     // commonly zero-initialize `panto_parse_options_t` with only `struct_size` set.
     return .{
-        .mode = o.mode,
+        .mode = mode,
         .recursive_message = (o.flags & PantoParseFlags.recursive_message) != 0,
         .allow_bare_lf = (o.flags & PantoParseFlags.allow_bare_lf) != 0,
         .allow_missing_close_boundary = (o.flags & PantoParseFlags.allow_missing_close_boundary) != 0,
@@ -321,14 +362,12 @@ fn parseParseOptions(opts: ?*const PantoParseOptions) error{ AbiMismatch, Invali
 
 fn mapParserError(err: ?*PantoError, e: parserlib.Error, detail: parserlib.ErrorDetail) PantoStatus {
     const code: PantoStatus = switch (e) {
-        error.AbiMismatch => .err_abi_mismatch,
         error.InvalidArgument => .err_invalid_arg,
         error.InvalidSyntax => .err_syntax,
         error.LimitExceeded => .err_limit_exceeded,
         error.OutOfMemory => .err_oom,
     };
     const msg = if (detail.message.len > 0) detail.message else switch (e) {
-        error.AbiMismatch => "ABI mismatch",
         error.InvalidArgument => "invalid argument",
         error.InvalidSyntax => "MIME syntax error",
         error.LimitExceeded => "configured parse limit exceeded",
@@ -347,7 +386,7 @@ fn mapParserError(err: ?*PantoError, e: parserlib.Error, detail: parserlib.Error
 
 export fn panto_doc_destroy(doc: ?*PantoDoc) void {
     const raw = doc orelse return;
-    const d = doclib.Document.fromOpaque(raw);
+    const d = docFromOpaque(raw);
     const backing = alloclib.BackingAllocator.fromAllocator(d.backing);
     d.destroy();
     backing.deinit();
@@ -355,17 +394,17 @@ export fn panto_doc_destroy(doc: ?*PantoDoc) void {
 
 export fn panto_doc_source_bytes(doc: ?*const PantoDoc) PantoSlice {
     const raw = doc orelse return PantoSlice.empty;
-    return PantoSlice.fromSlice(doclib.Document.fromOpaqueConst(raw).source);
+    return PantoSlice.fromSlice(docFromOpaqueConst(raw).source);
 }
 
 export fn panto_doc_root(doc: ?*PantoDoc) ?*PantoPart {
     const raw = doc orelse return null;
-    return doclib.Document.fromOpaque(raw).root.toOpaque();
+    return partToOpaque(docFromOpaque(raw).root);
 }
 
 export fn panto_doc_root_const(doc: ?*const PantoDoc) ?*const PantoPart {
     const raw = doc orelse return null;
-    return doclib.Document.fromOpaqueConst(raw).root.toOpaqueConst();
+    return partToOpaqueConst(docFromOpaqueConst(raw).root);
 }
 
 export fn panto_doc_set_root(
@@ -387,14 +426,14 @@ export fn panto_doc_set_root(
         return setError(err, .err_invalid_arg, "new_root is null");
     };
 
-    const d = doclib.Document.fromOpaque(d_raw);
-    const r = doclib.Part.fromOpaque(r_raw);
+    const d = docFromOpaque(d_raw);
+    const r = partFromOpaque(r_raw);
     const old_root = d.setRoot(r) catch |e| {
         return mapDocError(err, e);
     };
 
     if (out_old_root) |out| {
-        out.* = old_root.toOpaque();
+        out.* = partToOpaque(old_root);
     } else {
         // Caller did not request the previous root; tombstone it immediately
         // so an unreachable subtree cannot be reused accidentally.
@@ -409,7 +448,7 @@ export fn panto_doc_set_root(
 
 export fn panto_doc_parse_diagnostic_count(doc: ?*const PantoDoc) usize {
     const raw = doc orelse return 0;
-    return doclib.Document.fromOpaqueConst(raw).diagnostics.items.len;
+    return docFromOpaqueConst(raw).diagnostics.items.len;
 }
 
 export fn panto_doc_parse_diagnostic_at(
@@ -423,7 +462,7 @@ export fn panto_doc_parse_diagnostic_at(
         return .err_abi_mismatch;
     }
 
-    const items = doclib.Document.fromOpaqueConst(d_raw).diagnostics.items;
+    const items = docFromOpaqueConst(d_raw).diagnostics.items;
     if (idx >= items.len) {
         return .err_out_of_range;
     }
@@ -431,12 +470,12 @@ export fn panto_doc_parse_diagnostic_at(
     const diag = items[idx];
     o.* = .{
         .struct_size = @sizeOf(PantoDiagnostic),
-        .code = diag.code,
-        .severity = diag.severity,
-        .span = diag.span,
+        .code = PantoDiagCode.fromZig(diag.code),
+        .severity = PantoDiagSeverity.fromZig(diag.severity),
+        .span = PantoSpan.fromZig(diag.span),
         .message = PantoSlice.fromSlice(diag.message),
         // Return null if the part was later removed/destroyed by tree edits.
-        .part = if (diag.part) |p| (if (p.destroyed) null else p.toOpaqueConst()) else null,
+        .part = if (diag.part) |p| (if (p.destroyed) null else partToOpaqueConst(p)) else null,
     };
     return .ok;
 }
@@ -462,11 +501,11 @@ export fn panto_doc_validate(
             const self: *@This() = @ptrCast(@alignCast(bridge_ctx.?));
             const c_diag: PantoDiagnostic = .{
                 .struct_size = @sizeOf(PantoDiagnostic),
-                .code = diag.code,
-                .severity = diag.severity,
-                .span = diag.span,
+                .code = PantoDiagCode.fromZig(diag.code),
+                .severity = PantoDiagSeverity.fromZig(diag.severity),
+                .span = PantoSpan.fromZig(diag.span),
                 .message = PantoSlice.fromSlice(diag.message),
-                .part = if (diag.part) |p| p.toOpaqueConst() else null,
+                .part = if (diag.part) |p| partToOpaqueConst(p) else null,
             };
             return self.cb.?(self.ctx, &c_diag);
         }
@@ -474,7 +513,7 @@ export fn panto_doc_validate(
 
     var bridge: CBridge = .{ .cb = cb, .ctx = ctx };
     const zig_cb: ?validatelib.Callback = if (cb != null) &CBridge.onDiag else null;
-    const res = validatelib.validateDoc(doclib.Document.fromOpaqueConst(d_raw), zig_cb, &bridge);
+    const res = validatelib.validateDoc(docFromOpaqueConst(d_raw), zig_cb, &bridge);
 
     if (res.err) |e| {
         const status: PantoStatus = switch (e) {
@@ -499,7 +538,7 @@ const invalid_span: PantoSpan = .{ .offset = 0, .len = 0, .valid = false };
 // and destroyed-tombstone handles return safe defaults.
 fn livePart(part: ?*PantoPart) ?*doclib.Part {
     const raw = part orelse return null;
-    const p = doclib.Part.fromOpaque(raw);
+    const p = partFromOpaque(raw);
     if (p.destroyed) {
         return null;
     }
@@ -508,7 +547,7 @@ fn livePart(part: ?*PantoPart) ?*doclib.Part {
 
 fn livePartConst(part: ?*const PantoPart) ?*const doclib.Part {
     const raw = part orelse return null;
-    const p = doclib.Part.fromOpaqueConst(raw);
+    const p = partFromOpaqueConst(raw);
     if (p.destroyed) {
         return null;
     }
@@ -517,29 +556,29 @@ fn livePartConst(part: ?*const PantoPart) ?*const doclib.Part {
 
 export fn panto_part_kind(part: ?*const PantoPart) PantoPartKind {
     const p = livePartConst(part) orelse return .leaf;
-    return p.kind;
+    return PantoPartKind.fromZig(p.kind);
 }
 
 export fn panto_part_doc(part: ?*PantoPart) ?*PantoDoc {
     const p = livePart(part) orelse return null;
-    return p.doc.toOpaque();
+    return docToOpaque(p.doc);
 }
 
 export fn panto_part_doc_const(part: ?*const PantoPart) ?*const PantoDoc {
     const p = livePartConst(part) orelse return null;
-    return p.doc.toOpaqueConst();
+    return docToOpaqueConst(p.doc);
 }
 
 export fn panto_part_parent(part: ?*PantoPart) ?*PantoPart {
     const self = livePart(part) orelse return null;
     const p = self.parent orelse return null;
-    return p.toOpaque();
+    return partToOpaque(p);
 }
 
 export fn panto_part_parent_const(part: ?*const PantoPart) ?*const PantoPart {
     const self = livePartConst(part) orelse return null;
     const p = self.parent orelse return null;
-    return p.toOpaqueConst();
+    return partToOpaqueConst(p);
 }
 
 export fn panto_part_is_detached(part: ?*const PantoPart) bool {
@@ -554,17 +593,17 @@ export fn panto_part_is_dirty(part: ?*const PantoPart) bool {
 
 export fn panto_part_raw_span(part: ?*const PantoPart) PantoSpan {
     const p = livePartConst(part) orelse return invalid_span;
-    return p.raw_span;
+    return PantoSpan.fromZig(p.raw_span);
 }
 
 export fn panto_part_header_span(part: ?*const PantoPart) PantoSpan {
     const p = livePartConst(part) orelse return invalid_span;
-    return p.header_span;
+    return PantoSpan.fromZig(p.header_span);
 }
 
 export fn panto_part_body_span(part: ?*const PantoPart) PantoSpan {
     const p = livePartConst(part) orelse return invalid_span;
-    return p.body_span;
+    return PantoSpan.fromZig(p.body_span);
 }
 
 export fn panto_part_child_count(part: ?*const PantoPart) usize {
@@ -578,7 +617,7 @@ export fn panto_part_child_at(part: ?*PantoPart, idx: usize) ?*PantoPart {
     if (idx >= items.len) {
         return null;
     }
-    return items[idx].toOpaque();
+    return partToOpaque(items[idx]);
 }
 
 export fn panto_part_child_at_const(part: ?*const PantoPart, idx: usize) ?*const PantoPart {
@@ -602,10 +641,13 @@ export fn panto_part_new(
         return setError(err, .err_invalid_arg, "doc is null");
     };
 
-    const part = doclib.Document.fromOpaque(d_raw).createPart(kind) catch |e| {
+    const zig_kind = kind.toZig() orelse {
+        return setError(err, .err_invalid_arg, "invalid argument");
+    };
+    const part = docFromOpaque(d_raw).createPart(zig_kind) catch |e| {
         return mapDocError(err, e);
     };
-    out.* = part.toOpaque();
+    out.* = partToOpaque(part);
     return .ok;
 }
 
@@ -617,7 +659,7 @@ export fn panto_part_destroy(detached_part: ?*PantoPart, err: ?*PantoError) Pant
         return setError(err, .err_invalid_arg, "detached_part is null");
     };
 
-    doclib.Part.fromOpaque(raw).destroyDetached() catch |e| {
+    partFromOpaque(raw).destroyDetached() catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -639,7 +681,7 @@ export fn panto_part_insert_child(
         return setError(err, .err_invalid_arg, "detached_child is null");
     };
 
-    doclib.Part.fromOpaque(p_raw).insertChild(idx, doclib.Part.fromOpaque(c_raw)) catch |e| {
+    partFromOpaque(p_raw).insertChild(idx, partFromOpaque(c_raw)) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -653,7 +695,7 @@ export fn panto_part_remove_child(parent: ?*PantoPart, idx: usize, err: ?*PantoE
         return setError(err, .err_invalid_arg, "parent is null");
     };
 
-    doclib.Part.fromOpaque(p_raw).removeChild(idx) catch |e| {
+    partFromOpaque(p_raw).removeChild(idx) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -676,10 +718,10 @@ export fn panto_part_detach_child(
         return setError(err, .err_invalid_arg, "parent is null");
     };
 
-    const child = doclib.Part.fromOpaque(p_raw).detachChild(idx) catch |e| {
+    const child = partFromOpaque(p_raw).detachChild(idx) catch |e| {
         return mapDocError(err, e);
     };
-    out.* = child.toOpaque();
+    out.* = partToOpaque(child);
     return .ok;
 }
 
@@ -696,7 +738,7 @@ export fn panto_part_move_child(
         return setError(err, .err_invalid_arg, "parent is null");
     };
 
-    doclib.Part.fromOpaque(p_raw).moveChild(from_idx, to_idx) catch |e| {
+    partFromOpaque(p_raw).moveChild(from_idx, to_idx) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -718,7 +760,7 @@ export fn panto_part_header_at(part: ?*const PantoPart, idx: usize, out: ?*Panto
         return .err_abi_mismatch;
     }
 
-    const p = doclib.Part.fromOpaqueConst(p_raw);
+    const p = partFromOpaqueConst(p_raw);
     if (p.destroyed) {
         return .err_invalid_state;
     }
@@ -733,7 +775,7 @@ export fn panto_part_header_at(part: ?*const PantoPart, idx: usize, out: ?*Panto
         .name = PantoSlice.fromSlice(h.name),
         .raw_value = PantoSlice.fromSlice(h.raw_value),
         .value = PantoSlice.fromSlice(h.value),
-        .span = h.span,
+        .span = PantoSpan.fromZig(h.span),
         .is_dirty = h.is_dirty,
     };
     return .ok;
@@ -749,7 +791,7 @@ export fn panto_part_header_find(
     const out = out_idx orelse return .err_invalid_arg;
     const name = name_ci.toSlice() orelse return .err_invalid_arg;
 
-    const p = doclib.Part.fromOpaqueConst(p_raw);
+    const p = partFromOpaqueConst(p_raw);
     if (p.destroyed) {
         return .err_invalid_state;
     }
@@ -779,7 +821,7 @@ export fn panto_part_header_add(
         return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).addHeader(name_s, val_s) catch |e| {
+    partFromOpaque(p_raw).addHeader(name_s, val_s) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -805,7 +847,7 @@ export fn panto_part_header_insert(
         return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).insertHeader(idx, name_s, val_s) catch |e| {
+    partFromOpaque(p_raw).insertHeader(idx, name_s, val_s) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -830,7 +872,7 @@ export fn panto_part_header_set(
         return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setHeader(name_s, val_s) catch |e| {
+    partFromOpaque(p_raw).setHeader(name_s, val_s) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -852,7 +894,7 @@ export fn panto_part_header_set_at(
         return setError(err, .err_invalid_arg, "header value ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setHeaderAt(idx, val_s) catch |e| {
+    partFromOpaque(p_raw).setHeaderAt(idx, val_s) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -866,7 +908,7 @@ export fn panto_part_header_remove_at(part: ?*PantoPart, idx: usize, err: ?*Pant
         return setError(err, .err_invalid_arg, "part is null");
     };
 
-    doclib.Part.fromOpaque(p_raw).removeHeaderAt(idx) catch |e| {
+    partFromOpaque(p_raw).removeHeaderAt(idx) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -887,7 +929,7 @@ export fn panto_part_header_remove_all(
         return setError(err, .err_invalid_arg, "header name ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).removeAllHeaders(name_s) catch |e| {
+    partFromOpaque(p_raw).removeAllHeaders(name_s) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -920,7 +962,7 @@ export fn panto_part_set_boundary(
         return setError(err, .err_invalid_arg, "boundary.ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setBoundary(b_slice) catch |e| {
+    partFromOpaque(p_raw).setBoundary(b_slice) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -949,7 +991,7 @@ export fn panto_part_set_preamble(
         return setError(err, .err_invalid_arg, "preamble.ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setPreamble(pre_slice) catch |e| {
+    partFromOpaque(p_raw).setPreamble(pre_slice) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -978,7 +1020,7 @@ export fn panto_part_set_epilogue(
         return setError(err, .err_invalid_arg, "epilogue.ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setEpilogue(epi_slice) catch |e| {
+    partFromOpaque(p_raw).setEpilogue(epi_slice) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -990,7 +1032,7 @@ export fn panto_part_set_epilogue(
 
 export fn panto_part_cte(part: ?*const PantoPart) PantoCTE {
     const p = livePartConst(part) orelse return .cte_7bit;
-    return p.cte();
+    return PantoCTE.fromZig(p.cte());
 }
 
 export fn panto_part_cte_raw(part: ?*const PantoPart) PantoSlice {
@@ -1020,7 +1062,7 @@ export fn panto_part_decode_body_to_writer(
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
 
-    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&w.interface) catch |e| {
+    partFromOpaqueConst(p_raw).decodeBodyToWriter(&w.interface) catch |e| {
         if (e == error.WriteFailed) {
             return setError(err, w.last_status, "write callback failed");
         }
@@ -1059,7 +1101,7 @@ export fn panto_part_decode_body_to_bytes(
     var collect: std.Io.Writer.Allocating = .init(scratch_alloc);
     defer collect.deinit();
 
-    doclib.Part.fromOpaqueConst(p_raw).decodeBodyToWriter(&collect.writer) catch |e| {
+    partFromOpaqueConst(p_raw).decodeBodyToWriter(&collect.writer) catch |e| {
         if (e == error.WriteFailed) {
             return setError(err, .err_oom, "out of memory while decoding body");
         }
@@ -1089,7 +1131,10 @@ export fn panto_part_set_body_decoded(
         return setError(err, .err_invalid_arg, "decoded_bytes.ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setBodyDecoded(bytes, target_cte) catch |e| {
+    const zig_cte = target_cte.toZig() orelse {
+        return setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding");
+    };
+    partFromOpaque(p_raw).setBodyDecoded(bytes, zig_cte) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -1111,7 +1156,10 @@ export fn panto_part_set_body_raw(
         return setError(err, .err_invalid_arg, "encoded_bytes.ptr is null with non-zero len");
     };
 
-    doclib.Part.fromOpaque(p_raw).setBodyRaw(bytes, cte) catch |e| {
+    const zig_cte = cte.toZig() orelse {
+        return setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding");
+    };
+    partFromOpaque(p_raw).setBodyRaw(bytes, zig_cte) catch |e| {
         return mapDocError(err, e);
     };
     return .ok;
@@ -1142,7 +1190,7 @@ export fn panto_doc_write(
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
 
-    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &w.interface) catch |e| {
+    serializerlib.Serializer.writeDoc(docFromOpaqueConst(d_raw), write_opts, &w.interface) catch |e| {
         return mapSerializerError(err, e, w.last_status);
     };
     return .ok;
@@ -1182,7 +1230,7 @@ export fn panto_doc_write_to_bytes(
     var collect: std.Io.Writer.Allocating = .init(scratch_alloc);
     defer collect.deinit();
 
-    serializerlib.Serializer.writeDoc(doclib.Document.fromOpaqueConst(d_raw), write_opts, &collect.writer) catch |e| {
+    serializerlib.Serializer.writeDoc(docFromOpaqueConst(d_raw), write_opts, &collect.writer) catch |e| {
         return mapSerializerError(err, e, .err_oom);
     };
 
@@ -1214,7 +1262,7 @@ export fn panto_part_write(
         error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
     };
 
-    const p = doclib.Part.fromOpaqueConst(p_raw);
+    const p = partFromOpaqueConst(p_raw);
     serializerlib.Serializer.writePart(p, write_opts, p == p.doc.root, &w.interface) catch |e| {
         return mapSerializerError(err, e, w.last_status);
     };
@@ -1234,16 +1282,13 @@ fn parseWriteOptions(opts: ?*const PantoWriteOptions) error{ AbiMismatch, Invali
         return error.InvalidArgument;
     }
 
-    switch (o.line_ending) {
-        .preserve, .crlf, .lf => {},
-        _ => return error.InvalidArgument,
-    }
+    const line_ending = o.line_ending.toZig() orelse return error.InvalidArgument;
 
     return .{
         .canonicalize = (o.flags & PantoWriteFlags.canonicalize) != 0,
         .ensure_mime_version = (o.flags & PantoWriteFlags.ensure_mime_version) != 0,
         .regenerate_colliding_boundary = (o.flags & PantoWriteFlags.regenerate_colliding_boundary) != 0,
-        .line_ending = o.line_ending,
+        .line_ending = line_ending,
     };
 }
 
@@ -1274,7 +1319,6 @@ fn prepareError(err: ?*PantoError) bool {
 
 fn mapDocError(err: ?*PantoError, e: doclib.Error) PantoStatus {
     return switch (e) {
-        error.AbiMismatch => setError(err, .err_abi_mismatch, "ABI mismatch"),
         error.InvalidArgument => setError(err, .err_invalid_arg, "invalid argument"),
         error.InvalidHeader => setError(err, .err_invalid_header, "invalid header name or value"),
         error.InvalidState => setError(err, .err_invalid_state, "invalid entity or tree state"),
