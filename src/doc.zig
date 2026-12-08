@@ -14,6 +14,8 @@ const types = @import("types.zig");
 const std = @import("std");
 const headers = @import("headers.zig");
 const ctelib = @import("cte.zig");
+const serializerlib = @import("serializer.zig");
+const validatelib = @import("validate.zig");
 
 pub const Error = error{
     InvalidArgument,
@@ -66,6 +68,30 @@ pub const Document = struct {
         // `destroy(self)` invalidates `self.backing`.
         const backing = self.backing;
         backing.destroy(self);
+    }
+
+    pub fn deinit(self: *Document) void {
+        self.destroy();
+    }
+
+    pub fn write(self: *const Document, opts: serializerlib.Options, w: *std.Io.Writer) serializerlib.Error!void {
+        return serializerlib.Serializer.writeDoc(self, opts, w);
+    }
+
+    pub fn toOwnedSlice(self: *const Document, allocator: std.mem.Allocator, opts: serializerlib.Options) serializerlib.Error![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        serializerlib.Serializer.writeDoc(self, opts, &out.writer) catch |e| {
+            if (e == error.WriteFailed) {
+                return error.OutOfMemory;
+            }
+            return e;
+        };
+        return try out.toOwnedSlice();
+    }
+
+    pub fn validate(self: *const Document, cb: ?validatelib.Callback, ctx: ?*anyopaque) validatelib.Result {
+        return validatelib.validateDoc(self, cb, ctx);
     }
 
     pub fn addDiagnostic(self: *Document, diag: Diagnostic) Error!void {
@@ -643,6 +669,18 @@ pub const Part = struct {
                 try ctelib.decode(encoding, bytes, w);
             },
         }
+    }
+
+    pub fn decodeBodyAlloc(self: *const Part, allocator: std.mem.Allocator) Error![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        self.decodeBodyToWriter(&out.writer) catch |e| {
+            if (e == error.WriteFailed) {
+                return error.OutOfMemory;
+            }
+            return e;
+        };
+        return try out.toOwnedSlice();
     }
 };
 
