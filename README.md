@@ -1,13 +1,13 @@
 # libpanto
 
-A standalone, zero-dependency, lossless MIME parsing, editing, validation, and serialization library written in Zig and exposed through a flat C99 ABI (`panto.h`).
+A standalone, zero-dependency, lossless MIME parsing, editing, validation, and serialization library written in Zig, exposing both a native Zig module (`libpanto`) and a flat C99 ABI (`panto.h`).
 
 Designed for email clients, gateways, archivists, and mail tooling that need to parse untrusted MIME messages safely, make surgical edits without breaking untouched parts (e.g. DKIM-signed subtrees), or compose RFC-compliant messages from scratch.
 
 ## Features
 
 - **Lossless Concrete Syntax Tree (CST)**: Preserves header ordering, original field-name casing, spacing, folding, multipart preambles/epilogues, and raw byte spans. Untouched subtrees serialize back byte-for-byte identically.
-- **Flat C99 ABI**: Single header (`panto.h`), static (`libpanto.a`) and shared (`libpanto.so` / `libpanto.dylib` / `libpanto.dll`) builds, plus a relocatable `pkg-config` file (`libpanto.pc`). Easy to bind from C, C++, Go, Rust, Python, or Zig.
+- **Native Zig API & Flat C99 ABI**: Use directly in Zig projects as a `build.zig.zon` package (`@import("libpanto")`) with `std.mem.Allocator`, `*std.Io.Writer`, and closed Zig enums (without exporting C symbols), or link from C, C++, Go, Rust, or Python via a single C99 header (`panto.h`), static (`libpanto.a`) / shared (`libpanto.so` / `libpanto.dylib` / `libpanto.dll`) libraries, and `libpanto.pc`.
 - **Zero-Copy & Streaming Friendly**: Parse borrowed buffers with zero body copies (`panto_parse_bytes_borrowed`), or copy into a self-contained document (`panto_parse_bytes`). Supports custom allocators (`panto_allocator_t`) and streaming write callbacks (`panto_writer_t`).
 - **RFC Coverage**: RFC 2045 (MIME Part 1), RFC 2046 (MIME Part 2, including `multipart/digest` and recursive `message/rfc822`), RFC 2231 (extended & continued parameters), RFC 2387 (`multipart/related`), RFC 5322 (Internet Message Format), and RFC 6532 (UTF-8 headers and `message/global`).
 - **Hardened for Untrusted Input**: Configurable parse limits (`max_depth`, `max_parts`, `max_header_bytes`, `max_total_bytes`, etc.), lenient recovery with structured diagnostics alongside strict RFC mode (`PANTO_PARSE_STRICT`), and protections against MIME smuggling, header injection, and algorithmic DoS.
@@ -75,6 +75,60 @@ int main(void) {
 
 For a complete example composing a `multipart/mixed` email with nested `multipart/alternative` (plain + HTML QP) and CSV/PNG attachments from scratch, see [`examples/compose_with_attachments.c`](examples/compose_with_attachments.c).
 
+## Quick Start (Zig)
+
+Requires **Zig 0.17.1**. Add `libpanto` to your `build.zig.zon`:
+
+```sh
+zig fetch --save git+https://github.com/libpanto/libpanto
+```
+
+Wire the module in your `build.zig`:
+
+```zig
+const libpanto = b.dependency("libpanto", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("libpanto", libpanto.module("libpanto"));
+```
+
+### Parse, Decode, Edit, and Serialize
+
+```zig
+const std = @import("std");
+const panto = @import("libpanto");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const raw =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: text/plain; charset=\"utf-8\"\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "SGVsbG8gZnJvbSBsaWJwYW50byE=\r\n";
+
+    const doc = try panto.parse(allocator, raw, .{});
+    defer doc.deinit();
+
+    // Decode the body
+    const decoded = try doc.root.decodeBodyAlloc(allocator);
+    defer allocator.free(decoded);
+    std.debug.print("Decoded: {s}\n", .{decoded});
+
+    // Surgical edit: add a header while preserving existing headers & body verbatim
+    try doc.root.addHeader("X-Processed-By", "libpanto");
+
+    // Serialize back to wire bytes (or stream via doc.write(.{}, writer))
+    const wire = try doc.toOwnedSlice(allocator, .{});
+    defer allocator.free(wire);
+    std.debug.print("{s}", .{wire});
+}
+```
+
 ## Building
 
 Requires **Zig 0.17.1**.
@@ -83,7 +137,7 @@ Requires **Zig 0.17.1**.
 # Build static + shared libraries, headers, and pkg-config file into zig-out/
 zig build -Doptimize=ReleaseFast
 
-# Run unit tests, C ABI layout verification, and the C99 smoke test
+# Run unit tests, Zig API tests, C ABI layout verification, and the C99 smoke test
 zig build test
 ```
 
@@ -110,7 +164,7 @@ cc -std=c99 examples/compose_with_attachments.c $(PKG_CONFIG_PATH=zig-out/lib/pk
 
 ## Testing & Correctness
 
-Unit tests, C ABI layout verification, and the C99 smoke test live in this repository (`zig build test`).
+Unit tests, Zig API integration tests, C ABI layout verification, and the C99 smoke test live in this repository (`zig build test`).
 
 For corpus-scale invariant testing and differential testing through the public C99 ABI (Go `net/mail` + Python `email` triangulation, etc), see the companion repository: [**libpanto-correctness**](https://github.com/libpanto/libpanto-correctness).
 
