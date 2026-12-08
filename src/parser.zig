@@ -890,7 +890,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
     defer doc_global.destroy();
     try std.testing.expectEqual(abi_types.PantoPartKind.leaf, doc_global.root.kind);
     try std.testing.expectEqual(abi_types.PantoCTE.cte_base64, doc_global.root.cte());
-    try std.testing.expectEqual(abi_types.PantoStatus.ok, validatelib.validateDoc(doc_global, null, null).status);
+    try std.testing.expect(validatelib.validateDoc(doc_global, null, null).err == null);
 
     // message/rfc822 with base64 is still forbidden per RFC 2045 §6.4 even with recursive_message = false
     const rfc822_b64 =
@@ -902,7 +902,7 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
     try std.testing.expectError(Error.InvalidSyntax, parse(rfc822_b64, .{ .mode = .strict, .recursive_message = false }, true, std.testing.allocator));
     const doc_822_lenient = try parse(rfc822_b64, .{ .mode = .lenient, .recursive_message = false }, true, std.testing.allocator);
     defer doc_822_lenient.destroy();
-    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validatelib.validateDoc(doc_822_lenient, null, null).status);
+    try std.testing.expectEqual(@as(?validatelib.Error, validatelib.Error.EncodingViolation), validatelib.validateDoc(doc_822_lenient, null, null).err);
 
     // 2. RFC 5322 §2.2: folded continuation line with NUL fails in strict mode, records diagnostic in lenient
     const folded_nul = "Subject: line1\r\n bad\x00cont\r\n\r\nbody";
@@ -1054,7 +1054,7 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     defer doc_ct.destroy();
     try std.testing.expect(doc_ct.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_ct.diagnostics.items[0].code);
-    try std.testing.expectEqual(abi_types.PantoStatus.err_invalid_header, validatelib.validateDoc(doc_ct, null, null).status);
+    try std.testing.expectEqual(@as(?validatelib.Error, validatelib.Error.InvalidHeader), validatelib.validateDoc(doc_ct, null, null).err);
 
     // 2. Duplicate Content-Transfer-Encoding must fail in strict mode, warn in lenient mode, and fail validateDoc
     const dup_cte =
@@ -1070,7 +1070,7 @@ test "VULN-02: duplicate Content-Type and Content-Transfer-Encoding smuggling" {
     defer doc_cte.destroy();
     try std.testing.expect(doc_cte.diagnostics.items.len >= 1);
     try std.testing.expectEqual(abi_types.PantoDiagCode.malformed_header, doc_cte.diagnostics.items[0].code);
-    try std.testing.expectEqual(abi_types.PantoStatus.err_invalid_header, validatelib.validateDoc(doc_cte, null, null).status);
+    try std.testing.expectEqual(@as(?validatelib.Error, validatelib.Error.InvalidHeader), validatelib.validateDoc(doc_cte, null, null).err);
 
     // 3. Serializer must not leave a stale colliding boundary on a duplicate Content-Type header
     const doc_mp = try doclib.Document.create(std.testing.allocator, .multipart);

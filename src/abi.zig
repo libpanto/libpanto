@@ -454,9 +454,37 @@ export fn panto_doc_validate(
         return setError(err, .err_invalid_arg, "doc is null");
     };
 
-    const res = validatelib.validateDoc(doclib.Document.fromOpaqueConst(d_raw), cb, ctx);
-    if (res.status != .ok) {
-        return setError(err, res.status, res.message);
+    const CBridge = struct {
+        cb: PantoDiagCallback,
+        ctx: ?*anyopaque,
+
+        fn onDiag(bridge_ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(bridge_ctx.?));
+            const c_diag: PantoDiagnostic = .{
+                .struct_size = @sizeOf(PantoDiagnostic),
+                .code = diag.code,
+                .severity = diag.severity,
+                .span = diag.span,
+                .message = PantoSlice.fromSlice(diag.message),
+                .part = if (diag.part) |p| p.toOpaqueConst() else null,
+            };
+            return self.cb.?(self.ctx, &c_diag);
+        }
+    };
+
+    var bridge: CBridge = .{ .cb = cb, .ctx = ctx };
+    const zig_cb: ?validatelib.Callback = if (cb != null) &CBridge.onDiag else null;
+    const res = validatelib.validateDoc(doclib.Document.fromOpaqueConst(d_raw), zig_cb, &bridge);
+
+    if (res.err) |e| {
+        const status: PantoStatus = switch (e) {
+            error.InvalidState => .err_invalid_state,
+            error.InvalidHeader => .err_invalid_header,
+            error.EncodingViolation => .err_encoding_violation,
+            error.InvalidSyntax => .err_syntax,
+            error.BoundaryCollision => .err_boundary_collision,
+        };
+        return setError(err, status, res.message);
     }
     return .ok;
 }

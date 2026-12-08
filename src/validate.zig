@@ -11,22 +11,30 @@ const doclib = @import("doc.zig");
 const headerlib = @import("headers.zig");
 const serializerlib = @import("serializer.zig");
 
+pub const Error = error{
+    InvalidState,
+    InvalidHeader,
+    EncodingViolation,
+    InvalidSyntax,
+    BoundaryCollision,
+};
+
+pub const Callback = *const fn (ctx: ?*anyopaque, diag: doclib.Diagnostic) bool;
+
 /// Summary returned by `validateDoc()`.
-/// `status` is the first `.err`-severity status encountered (or `.ok` if only
+/// `err` is the first `.err`-severity error encountered (or `null` if only
 /// warnings or no diagnostics were emitted). `message` points to a static string
 /// literal and does not depend on `Document` lifetime.
 pub const Result = struct {
-    status: abi_types.PantoStatus = .ok,
+    err: ?Error = null,
     message: []const u8 = "",
 };
 
 /// Validates `doc` recursively from `doc.root` without modifying it.
-/// `cb` is optional; passing `null` still computes and returns the first error
-/// status. The `PantoDiagnostic` pointer passed to `cb` is stack-allocated for
-/// the duration of the callback, so callers must copy any fields they keep.
+/// `cb` is optional; passing `null` still computes and returns the first error.
 pub fn validateDoc(
     doc: *const doclib.Document,
-    cb: abi_types.PantoDiagCallback,
+    cb: ?Callback,
     ctx: ?*anyopaque,
 ) Result {
     var v = Validator{
@@ -43,23 +51,23 @@ pub fn validateDoc(
             doc.root.header_span,
             "root entity missing MIME-Version header",
             doc.root,
-            .ok,
+            null,
         );
     }
 
     v.validatePart(doc.root);
     return .{
-        .status = v.first_error,
+        .err = v.first_error,
         .message = v.first_error_msg,
     };
 }
 
 const Validator = struct {
     allocator: std.mem.Allocator,
-    cb: abi_types.PantoDiagCallback,
+    cb: ?Callback,
     ctx: ?*anyopaque,
     stopped: bool = false,
-    first_error: abi_types.PantoStatus = .ok,
+    first_error: ?Error = null,
     first_error_msg: []const u8 = "",
 
     fn emit(
@@ -69,27 +77,26 @@ const Validator = struct {
         span: abi_types.PantoSpan,
         message: []const u8,
         part: ?*const doclib.Part,
-        err_status: abi_types.PantoStatus,
+        err_kind: ?Error,
     ) void {
         if (self.stopped) {
             return;
         }
 
-        if (severity == .err and self.first_error == .ok) {
-            self.first_error = if (err_status == .ok) .err_syntax else err_status;
+        if (severity == .err and self.first_error == null) {
+            self.first_error = err_kind orelse Error.InvalidSyntax;
             self.first_error_msg = message;
         }
 
         if (self.cb) |callback| {
-            const diag = abi_types.PantoDiagnostic{
-                .struct_size = @sizeOf(abi_types.PantoDiagnostic),
+            const diag: doclib.Diagnostic = .{
                 .code = code,
                 .severity = severity,
                 .span = span,
-                .message = abi_types.PantoSlice.fromSlice(message),
-                .part = if (part) |p| p.toOpaqueConst() else null,
+                .message = message,
+                .part = part,
             };
-            if (!callback(self.ctx, &diag)) {
+            if (!callback(self.ctx, diag)) {
                 self.stopped = true;
             }
         }
@@ -107,7 +114,7 @@ const Validator = struct {
                 part.raw_span,
                 "entity is destroyed",
                 part,
-                .err_invalid_state,
+                Error.InvalidState,
             );
             return;
         }
@@ -126,7 +133,7 @@ const Validator = struct {
                     h.span,
                     "invalid header field name",
                     part,
-                    .err_invalid_header,
+                    Error.InvalidHeader,
                 );
             }
             if (headerlib.Header.validateValue(h.raw_value)) |_| {} else |_| {
@@ -136,7 +143,7 @@ const Validator = struct {
                     h.span,
                     "invalid header field value",
                     part,
-                    .err_invalid_header,
+                    Error.InvalidHeader,
                 );
             }
             // Duplicate Content-Type or Content-Transfer-Encoding is an error
@@ -151,7 +158,7 @@ const Validator = struct {
                         h.span,
                         "duplicate Content-Type header",
                         part,
-                        .err_invalid_header,
+                        Error.InvalidHeader,
                     );
                 }
             } else if (headerlib.Header.eqlIgnoreCase(h.name, "Content-Transfer-Encoding")) {
@@ -163,7 +170,7 @@ const Validator = struct {
                         h.span,
                         "duplicate Content-Transfer-Encoding header",
                         part,
-                        .err_invalid_header,
+                        Error.InvalidHeader,
                     );
                 }
             }
@@ -177,7 +184,7 @@ const Validator = struct {
                 part.header_span,
                 "unknown Content-Transfer-Encoding token",
                 part,
-                .ok,
+                null,
             );
         }
 
@@ -192,7 +199,7 @@ const Validator = struct {
                     part.header_span,
                     "composite entity cannot use base64 or quoted-printable CTE",
                     part,
-                    .err_encoding_violation,
+                    Error.EncodingViolation,
                 );
             }
         }
@@ -207,7 +214,7 @@ const Validator = struct {
                         part.raw_span,
                         "message entity has more than one child",
                         part,
-                        .err_invalid_state,
+                        Error.InvalidState,
                     );
                 } else if (part.children.items.len == 1) {
                     self.validatePart(part.children.items[0]);
@@ -221,7 +228,7 @@ const Validator = struct {
                     part.raw_span,
                     "invalid entity kind",
                     part,
-                    .err_invalid_state,
+                    Error.InvalidState,
                 );
             },
         }
@@ -245,7 +252,7 @@ const Validator = struct {
                                 part.body_span,
                                 "leaf body contains invalid base64 data",
                                 part,
-                                .err_syntax,
+                                Error.InvalidSyntax,
                             );
                         };
                     },
@@ -257,7 +264,7 @@ const Validator = struct {
                                 part.body_span,
                                 "leaf body contains invalid quoted-printable data",
                                 part,
-                                .err_syntax,
+                                Error.InvalidSyntax,
                             );
                         };
                     },
@@ -291,7 +298,7 @@ const Validator = struct {
                             part.body_span,
                             "leaf body cannot be encoded with configured CTE",
                             part,
-                            .err_encoding_violation,
+                            Error.EncodingViolation,
                         );
                     };
                 }
@@ -313,7 +320,7 @@ const Validator = struct {
             .bare_lf => if (is_7bit) "7bit leaf body contains bare LF" else "8bit leaf body contains bare LF",
             .line_too_long => if (is_7bit) "7bit leaf body exceeds 998-octet line limit" else "8bit leaf body exceeds 998-octet line limit",
         };
-        self.emit(code, .err, part.body_span, msg, part, .err_encoding_violation);
+        self.emit(code, .err, part.body_span, msg, part, Error.EncodingViolation);
     }
 
     fn validateMultipart(self: *Validator, part: *const doclib.Part) void {
@@ -327,7 +334,7 @@ const Validator = struct {
                     ct.span,
                     "multipart/related missing required type parameter (RFC 2387)",
                     part,
-                    .ok,
+                    null,
                 );
             }
         }
@@ -358,7 +365,7 @@ const Validator = struct {
                         child.header_span,
                         "duplicate Content-ID among multipart children",
                         child,
-                        .ok,
+                        null,
                     );
                 } else {
                     seen_buf[seen_len] = cid;
@@ -382,7 +389,7 @@ const Validator = struct {
                         child.header_span,
                         "duplicate Content-ID among multipart children",
                         child,
-                        .ok,
+                        null,
                     );
                 }
             }
@@ -400,7 +407,7 @@ const Validator = struct {
                     part.raw_span,
                     "multipart boundary collides with preamble or child content",
                     part,
-                    .err_boundary_collision,
+                    Error.BoundaryCollision,
                 );
             }
         }
@@ -446,7 +453,7 @@ test "validateDoc reports warnings and errors without mutating doc and supports 
         count: usize = 0,
         stop_after: usize = 16,
 
-        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (self.count < self.codes.len) {
                 self.codes[self.count] = diag.code;
@@ -468,7 +475,7 @@ test "validateDoc reports warnings and errors without mutating doc and supports 
     // Full validation collects all warnings & errors
     var full = Collector{};
     const res_full = validateDoc(doc, &Collector.cb, &full);
-    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, res_full.status);
+    try std.testing.expectEqual(@as(?Error, Error.EncodingViolation), res_full.err);
     try std.testing.expect(full.contains(.missing_mime_version));
     try std.testing.expect(full.contains(.illegal_composite_cte));
     try std.testing.expect(full.contains(.missing_related_type));
@@ -481,9 +488,9 @@ test "validateDoc reports warnings and errors without mutating doc and supports 
     _ = validateDoc(doc, &Collector.cb, &early);
     try std.testing.expectEqual(@as(usize, 2), early.count);
 
-    // Null callback still returns first error status
+    // Null callback still returns first error
     const res_null = validateDoc(doc, null, null);
-    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, res_null.status);
+    try std.testing.expectEqual(@as(?Error, Error.EncodingViolation), res_null.err);
 }
 
 test "validateDoc returns ok for a clean RFC-compliant document" {
@@ -494,7 +501,7 @@ test "validateDoc returns ok for a clean RFC-compliant document" {
     try doc.root.setBodyRaw("YWJj", .cte_base64);
 
     const res = validateDoc(doc, null, null);
-    try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+    try std.testing.expect(res.err == null);
 }
 
 test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 2045 Section 2.8)" {
@@ -505,18 +512,18 @@ test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 
 
     // Valid 8bit UTF-8 passes
     try doc.root.setBodyRaw("caf\xc3\xa9\r\n", .cte_8bit);
-    try std.testing.expectEqual(abi_types.PantoStatus.ok, validateDoc(doc, null, null).status);
+    try std.testing.expect(validateDoc(doc, null, null).err == null);
 
     // Embedded NUL violates 8bit
     try doc.root.setBodyRaw("caf\x00\xc3\xa9", .cte_8bit);
-    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validateDoc(doc, null, null).status);
+    try std.testing.expectEqual(@as(?Error, Error.EncodingViolation), validateDoc(doc, null, null).err);
 
     // >998 octet line violates 8bit with .line_too_long diagnostic
     const long_line: [999]u8 = @splat(0xC3);
     try doc.root.setBodyRaw(&long_line, .cte_8bit);
     const State = struct {
         saw_long: bool = false,
-        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (diag.code == .line_too_long) {
                 self.saw_long = true;
@@ -525,7 +532,7 @@ test "validateDoc checks raw 8bit leaf bodies for NUL and >998 line limits (RFC 
         }
     };
     var st = State{};
-    try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, validateDoc(doc, &State.cb, &st).status);
+    try std.testing.expectEqual(@as(?Error, Error.EncodingViolation), validateDoc(doc, &State.cb, &st).err);
     try std.testing.expect(st.saw_long);
 }
 
@@ -556,7 +563,7 @@ test "VULN-05: linear-time duplicate Content-ID detection across many children" 
 
     const State = struct {
         dup_count: usize = 0,
-        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (diag.code == .duplicate_content_id) {
                 self.dup_count += 1;
@@ -571,7 +578,7 @@ test "VULN-05: linear-time duplicate Content-ID detection across many children" 
     const elapsed_ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
     const elapsed_ms = @divTrunc(elapsed_ns, std.time.ns_per_ms);
 
-    try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+    try std.testing.expect(res.err == null);
     try std.testing.expectEqual(@as(usize, 1), st.dup_count);
     try std.testing.expect(elapsed_ms < 2000);
 }
@@ -597,11 +604,11 @@ test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
     const Capture = struct {
         code: abi_types.PantoDiagCode = .none,
         msg: []const u8 = "",
-        fn cb(ctx: ?*anyopaque, diag: *const abi_types.PantoDiagnostic) callconv(.c) bool {
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (diag.severity == .err) {
                 self.code = diag.code;
-                self.msg = diag.message.toSlice() orelse "";
+                self.msg = diag.message;
             }
             return true;
         }
@@ -616,7 +623,7 @@ test "validateDoc classifies 7bit and 8bit leaf body violations specifically" {
 
         var cap = Capture{};
         const res = validateDoc(doc, &Capture.cb, &cap);
-        try std.testing.expectEqual(abi_types.PantoStatus.err_encoding_violation, res.status);
+        try std.testing.expectEqual(@as(?Error, Error.EncodingViolation), res.err);
         try std.testing.expectEqual(tc.expected_code, cap.code);
         try std.testing.expect(std.mem.indexOf(u8, cap.msg, tc.expected_msg_substr) != null);
     }
@@ -684,7 +691,7 @@ test "validateDoc duplicate Content-ID map spillover uses document allocator" {
     const allocs_before = mock.allocs;
     const frees_before = mock.frees;
     const res = validateDoc(doc, null, null);
-    try std.testing.expectEqual(abi_types.PantoStatus.ok, res.status);
+    try std.testing.expect(res.err == null);
     try std.testing.expect(mock.allocs > allocs_before);
     try std.testing.expectEqual(mock.allocs - allocs_before, mock.frees - frees_before);
 }
