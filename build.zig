@@ -16,12 +16,19 @@ pub fn build(b: *std.Build) void {
     options.addOption(u32, "version_patch", @intCast(version.patch));
 
     const mod = b.addModule("libpanto", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addOptions("build_options", options);
+
+    const abi_mod = b.createModule(.{
         .root_source_file = b.path("src/abi.zig"),
         .target = target,
         .optimize = optimize,
         .pic = true,
     });
-    mod.addOptions("build_options", options);
+    abi_mod.addOptions("build_options", options);
 
     const wf = b.addWriteFiles();
     const version_header = wf.add("panto_version.h", b.fmt(
@@ -55,18 +62,37 @@ pub fn build(b: *std.Build) void {
         .name = "panto",
         .linkage = linkage,
         .version = version,
-        .root_module = mod,
+        .root_module = abi_mod,
     });
     lib.installHeader(b.path("include/panto.h"), "panto.h");
     lib.installHeader(version_header, "panto_version.h");
     b.installArtifact(lib);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(pc_file, .lib, "pkgconfig/libpanto.pc").step);
 
-    const mod_tests = b.addTest(.{
+    const root_tests = b.addTest(.{
         .root_module = mod,
         .filters = test_filters,
     });
-    const run_mod_tests = b.addRunArtifact(mod_tests);
+    const run_root_tests = b.addRunArtifact(root_tests);
+
+    const abi_tests = b.addTest(.{
+        .root_module = abi_mod,
+        .filters = test_filters,
+    });
+    const run_abi_tests = b.addRunArtifact(abi_tests);
+
+    const zig_api_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/zig_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "libpanto", .module = mod },
+            },
+        }),
+        .filters = test_filters,
+    });
+    const run_zig_api_tests = b.addRunArtifact(zig_api_tests);
 
     const panto_c = b.addTranslateC(.{
         .root_source_file = b.path("include/panto.h"),
@@ -82,7 +108,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "libpanto", .module = mod },
+                .{ .name = "libpanto", .module = abi_mod },
                 .{ .name = "panto_c", .module = panto_c.createModule() },
             },
         }),
@@ -111,7 +137,9 @@ pub fn build(b: *std.Build) void {
     const run_c_smoke = b.addRunArtifact(c_smoke);
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_root_tests.step);
+    test_step.dependOn(&run_abi_tests.step);
+    test_step.dependOn(&run_zig_api_tests.step);
     test_step.dependOn(&run_abi_layout_tests.step);
     test_step.dependOn(&run_c_smoke.step);
 
