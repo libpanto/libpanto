@@ -128,18 +128,45 @@ pub const Serializer = struct {
             return Error.InvalidState;
         }
 
-        // RFC 2045 Section 6.4 + RFC 6532 Section 3.5: multipart/* and message/rfc822
-        // cannot use base64 or quoted-printable; message/global permits any CTE.
+        if (useFastPathWholePart(part, opts, is_root)) {
+            return;
+        }
+
+        // Semantic RFC 2045 Section 6.4 + RFC 6532 Section 3.5 check:
+        // `validateHeaders()` below only checks header syntax (not semantics), so
+        // this is where we reject `base64`/`quoted-printable` on `multipart/*` and
+        // `message/rfc822` containers (`message/global` permits any CTE).
+        //
+        // Follows the same lossless contract as `validateHeaders()`:
+        // - Untouched pre-existing CTE header from lenient parsing in lossless mode
+        //   (`canUseSingleHeaderFastPath` == true) -> preserved verbatim so callers
+        //   can round-trip or make unrelated edits (e.g. adding a top-level header)
+        //   on real-world mail without failing.
+        // - Newly added/edited CTE header, or `canonicalize` / EOL rewrite ->
+        //   rejected with `EncodingViolation` so libpanto never generates an invalid CTE.
         const is_restricted_composite = (part.kind == .multipart or part.kind == .message or part.isMessageRfc822()) and !part.isMessageGlobal();
         if (is_restricted_composite) {
             const cte = part.cte();
             if (cte == .base64 or cte == .quoted_printable) {
-                return Error.EncodingViolation;
-            }
-        }
+                const cte_preserved = if (part.findHeader("Content-Transfer-Encoding", 0)) |cte_idx|
+                    canUseSingleHeaderFastPath(part.headers.items[cte_idx], opts)
+                else
+                    false;
 
-        if (useFastPathWholePart(part, opts, is_root)) {
-            return;
+                // For a `.leaf` part that is only restricted because its Content-Type
+                // is `message/rfc822`, also ensure Content-Type wasn't just changed
+                // from a valid leaf type (e.g. `text/plain`) to `message/rfc822`.
+                var ct_preserved = true;
+                if (part.kind == .leaf) {
+                    if (part.findHeader("Content-Type", 0)) |ct_idx| {
+                        ct_preserved = canUseSingleHeaderFastPath(part.headers.items[ct_idx], opts);
+                    }
+                }
+
+                if (!cte_preserved or !ct_preserved) {
+                    return Error.EncodingViolation;
+                }
+            }
         }
 
         switch (part.kind) {
@@ -1015,6 +1042,135 @@ test "Serializer composite CTE rules match validator for message/global and mess
     try doc_rfc822.root.setBodyRaw("YWJj", .base64);
     var disc2: std.Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_rfc822, .{}, &disc2.writer));
+}
+
+test "Issue #6: lossless write preserves untouched composite CTE violations but rejects canonicalize and edited CTE" {
+    const parserlib = @import("parser.zig");
+    const validatelib = @import("validate.zig");
+
+    const samples = [_][]const u8{
+        "MIME-Version: 1.0\r\n" ++
+            "Subject: Original\r\n" ++
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n" ++
+            "Content-Transfer-Encoding: quoted-printable\r\n" ++
+            "\r\n" ++
+            "--b1\r\n" ++
+            "Content-Type: text/plain\r\n" ++
+            "\r\n" ++
+            "hello\r\n" ++
+            "--b1--\r\n",
+        "MIME-Version: 1.0\r\n" ++
+            "Subject: Original\r\n" ++
+            "Content-Type: multipart/alternative; boundary=\"b2\"\r\n" ++
+            "Content-Transfer-Encoding: base64\r\n" ++
+            "\r\n" ++
+            "--b2\r\n" ++
+            "Content-Type: text/plain\r\n" ++
+            "\r\n" ++
+            "hello\r\n" ++
+            "--b2--\r\n",
+    };
+
+    for (samples) |raw| {
+        const doc = try parserlib.parse(raw, .{ .mode = .lenient }, false, std.testing.allocator);
+        defer doc.destroy();
+
+        // 1. Untouched document round-trips byte-for-byte in lossless mode
+        var sink_lossless: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink_lossless.deinit();
+        try Serializer.writeDoc(doc, .{}, &sink_lossless.writer);
+        try std.testing.expectEqualStrings(raw, sink_lossless.written());
+
+        // 2. Explicit validation still flags the pre-existing composite CTE violation
+        try std.testing.expectEqual(
+            @as(?validatelib.Error, validatelib.Error.EncodingViolation),
+            validatelib.validateDoc(doc, null, null).err,
+        );
+
+        // 3. Canonicalize and line-ending conversion still reject pre-flight with 0 bytes written
+        var sink_canon: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink_canon.deinit();
+        try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .canonicalize = true }, &sink_canon.writer));
+        try std.testing.expectEqual(@as(usize, 0), sink_canon.written().len);
+
+        var sink_lf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink_lf.deinit();
+        try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .line_ending = .lf }, &sink_lf.writer));
+        try std.testing.expectEqual(@as(usize, 0), sink_lf.written().len);
+
+        // 4. Adding a header, editing an existing header, and editing a child part all succeed in lossless mode
+        try doc.root.addHeader("X-Processed-By", "libpanto");
+        try doc.root.setHeader("Subject", "Updated");
+        try doc.root.children.items[0].setBodyRaw("updated child body", .seven_bit);
+
+        var sink_edited: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink_edited.deinit();
+        try Serializer.writeDoc(doc, .{}, &sink_edited.writer);
+        try std.testing.expect(std.mem.indexOf(u8, sink_edited.written(), "X-Processed-By: libpanto\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sink_edited.written(), "Subject: Updated\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sink_edited.written(), "updated child body") != null);
+
+        // 5. Modifying Content-Transfer-Encoding to an illegal composite CTE is rejected even in lossless mode
+        try doc.root.setHeader("Content-Transfer-Encoding", "base64");
+        var sink_dirty_cte: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink_dirty_cte.deinit();
+        try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{}, &sink_dirty_cte.writer));
+        try std.testing.expectEqual(@as(usize, 0), sink_dirty_cte.written().len);
+
+        // 6. Removing the illegal CTE header allows canonicalize to succeed
+        try doc.root.removeAllHeaders("Content-Transfer-Encoding");
+        var sink_fixed: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink_fixed.deinit();
+        try Serializer.writeDoc(doc, .{ .canonicalize = true }, &sink_fixed.writer);
+        try std.testing.expect(sink_fixed.written().len > 0);
+    }
+
+    // 7. message/rfc822 with pre-existing base64 CTE (both recursive and non-recursive)
+    const rfc822_raw =
+        "MIME-Version: 1.0\r\n" ++
+        "Subject: Outer\r\n" ++
+        "Content-Type: message/rfc822\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "Subject: Inner\r\n" ++
+        "\r\n" ++
+        "inner body";
+
+    for ([_]bool{ false, true }) |recursive| {
+        const doc = try parserlib.parse(rfc822_raw, .{ .mode = .lenient, .recursive_message = recursive }, false, std.testing.allocator);
+        defer doc.destroy();
+
+        var sink1: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink1.deinit();
+        try Serializer.writeDoc(doc, .{}, &sink1.writer);
+        try std.testing.expectEqualStrings(rfc822_raw, sink1.written());
+
+        // Editing an unrelated header still serializes losslessly
+        try doc.root.setHeader("Subject", "Outer Edited");
+        var sink2: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sink2.deinit();
+        try Serializer.writeDoc(doc, .{}, &sink2.writer);
+        try std.testing.expect(std.mem.indexOf(u8, sink2.written(), "Subject: Outer Edited\r\n") != null);
+
+        // Canonicalize still rejects
+        var disc: std.Io.Writer.Discarding = .init(&.{});
+        try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc, .{ .canonicalize = true }, &disc.writer));
+    }
+
+    // 8. Changing Content-Type on a valid base64 text/plain leaf to message/rfc822 is rejected even in lossless mode
+    const valid_leaf =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "YWJj";
+    const doc_leaf = try parserlib.parse(valid_leaf, .{ .mode = .strict }, false, std.testing.allocator);
+    defer doc_leaf.destroy();
+    try doc_leaf.root.setHeader("Content-Type", "message/rfc822");
+    var sink_mut_ct: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_mut_ct.deinit();
+    try std.testing.expectError(Error.EncodingViolation, Serializer.writeDoc(doc_leaf, .{}, &sink_mut_ct.writer));
+    try std.testing.expectEqual(@as(usize, 0), sink_mut_ct.written().len);
 }
 
 test "Serializer BoundaryMap spillover uses document allocator" {

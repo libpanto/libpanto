@@ -996,11 +996,10 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
                 var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer sink.deinit();
 
-                // Lossless write must either return an expected serializer error (e.g. illegal composite CTE)
-                // or reproduce the exact input bytes verbatim.
-                if (serializerlib.Serializer.writeDoc(doc, .{}, &sink.writer)) |_| {
-                    try std.testing.expectEqualSlices(u8, input, sink.written());
-                } else |_| {}
+                // Lossless write on an unmodified parsed document must always succeed
+                // and reproduce the exact input bytes verbatim.
+                try serializerlib.Serializer.writeDoc(doc, .{}, &sink.writer);
+                try std.testing.expectEqualSlices(u8, input, sink.written());
 
                 // Canonical write must never panic.
                 var discarding: std.Io.Writer.Discarding = .init(&.{});
@@ -1031,6 +1030,7 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
             "Content-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nSubject: A\r\n\r\nx\r\n--d--",
             "Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nbody",
             "Content-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj",
+            "Content-Type: multipart/mixed; boundary=\"b\"\r\nContent-Transfer-Encoding: base64\r\n\r\n--b\r\n\r\nhi\r\n--b--",
         },
     });
 }
