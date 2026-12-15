@@ -53,6 +53,7 @@ pub const DiagCode = enum {
     truncated_part,
     invalid_base64,
     invalid_quoted_printable,
+    invalid_part_count,
 };
 
 pub const Span = struct {

@@ -327,6 +327,20 @@ const Validator = struct {
                     null,
                 );
             }
+
+            if (headerlib.Header.isMultipartSigned(ct.value) or headerlib.Header.isMultipartEncrypted(ct.value)) {
+                if (part.children.items.len != 2) {
+                    // RFC 1847 Sections 2.1 & 2.2: multipart/signed and multipart/encrypted must contain exactly 2 body parts.
+                    self.emit(
+                        .invalid_part_count,
+                        .err,
+                        part.header_span,
+                        "multipart/signed and multipart/encrypted must contain exactly 2 body parts (RFC 1847)",
+                        part,
+                        null,
+                    );
+                }
+            }
         }
 
         // Check for duplicate Content-ID among direct children in O(P * H) time.
@@ -684,4 +698,117 @@ test "validateDoc duplicate Content-ID map spillover uses document allocator" {
     try std.testing.expect(res.err == null);
     try std.testing.expect(mock.allocs > allocs_before);
     try std.testing.expectEqual(mock.allocs - allocs_before, mock.frees - frees_before);
+}
+
+test "validateDoc enforces RFC 1847 exact 2-part rule for multipart/signed and multipart/encrypted" {
+    const Capture = struct {
+        count: usize = 0,
+        code: types.DiagCode = .none,
+        severity: types.DiagSeverity = .info,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (diag.code == .invalid_part_count) {
+                self.count += 1;
+                self.code = diag.code;
+                self.severity = diag.severity;
+            }
+            return true;
+        }
+    };
+
+    const cases = [_]struct {
+        content_type: []const u8,
+        expect_signed: bool,
+        expect_encrypted: bool,
+        child_count: usize,
+        expect_err: bool,
+    }{
+        .{
+            .content_type = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256",
+            .expect_signed = true,
+            .expect_encrypted = false,
+            .child_count = 0,
+            .expect_err = true,
+        },
+        .{
+            .content_type = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256",
+            .expect_signed = true,
+            .expect_encrypted = false,
+            .child_count = 1,
+            .expect_err = true,
+        },
+        .{
+            .content_type = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256",
+            .expect_signed = true,
+            .expect_encrypted = false,
+            .child_count = 2,
+            .expect_err = false,
+        },
+        .{
+            .content_type = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256",
+            .expect_signed = true,
+            .expect_encrypted = false,
+            .child_count = 3,
+            .expect_err = true,
+        },
+        .{
+            .content_type = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .expect_signed = false,
+            .expect_encrypted = true,
+            .child_count = 0,
+            .expect_err = true,
+        },
+        .{
+            .content_type = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .expect_signed = false,
+            .expect_encrypted = true,
+            .child_count = 1,
+            .expect_err = true,
+        },
+        .{
+            .content_type = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .expect_signed = false,
+            .expect_encrypted = true,
+            .child_count = 2,
+            .expect_err = false,
+        },
+        .{
+            .content_type = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .expect_signed = false,
+            .expect_encrypted = true,
+            .child_count = 3,
+            .expect_err = true,
+        },
+    };
+
+    for (cases) |tc| {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", tc.content_type);
+        try doc.root.setBoundary("b1");
+
+        try std.testing.expectEqual(tc.expect_signed, doc.root.isMultipartSigned());
+        try std.testing.expectEqual(tc.expect_encrypted, doc.root.isMultipartEncrypted());
+
+        for (0..tc.child_count) |i| {
+            const child = try doc.createPart(.leaf);
+            try child.addHeader("Content-Type", "text/plain");
+            try child.setBodyRaw("body", .seven_bit);
+            try doc.root.insertChild(i, child);
+        }
+
+        var cap = Capture{};
+        const res = validateDoc(doc, &Capture.cb, &cap);
+        if (tc.expect_err) {
+            try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res.err);
+            try std.testing.expectEqual(@as(usize, 1), cap.count);
+            try std.testing.expectEqual(types.DiagCode.invalid_part_count, cap.code);
+            try std.testing.expectEqual(types.DiagSeverity.err, cap.severity);
+        } else {
+            try std.testing.expect(res.err == null);
+            try std.testing.expectEqual(@as(usize, 0), cap.count);
+        }
+    }
 }

@@ -279,6 +279,16 @@ pub const Header = struct {
         return std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "rfc822");
     }
 
+    pub fn isMultipartSigned(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "signed");
+    }
+
+    pub fn isMultipartEncrypted(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "encrypted");
+    }
+
     pub fn isMessageGlobal(value: []const u8) bool {
         const mt = parseMediaType(value) orelse return false;
         return std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "global");

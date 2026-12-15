@@ -154,7 +154,8 @@ enum {
     PANTO_DIAG_MISSING_RELATED_TYPE     = 11u, /* RFC 2387 multipart/related missing type= */
     PANTO_DIAG_TRUNCATED_PART           = 12u,
     PANTO_DIAG_INVALID_BASE64           = 13u,
-    PANTO_DIAG_INVALID_QUOTED_PRINTABLE = 14u
+    PANTO_DIAG_INVALID_QUOTED_PRINTABLE = 14u,
+    PANTO_DIAG_INVALID_PART_COUNT       = 15u  /* RFC 1847 multipart/signed or multipart/encrypted != 2 parts */
 };
 
 /**

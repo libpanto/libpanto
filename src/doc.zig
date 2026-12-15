@@ -524,6 +524,20 @@ pub const Part = struct {
         return headers.Header.isMultipartDigest(self.headers.items[idx].value);
     }
 
+    pub fn isMultipartSigned(self: *const Part) bool {
+        if (self.findHeader("Content-Type", 0)) |idx| {
+            return headers.Header.isMultipartSigned(self.headers.items[idx].value);
+        }
+        return false;
+    }
+
+    pub fn isMultipartEncrypted(self: *const Part) bool {
+        if (self.findHeader("Content-Type", 0)) |idx| {
+            return headers.Header.isMultipartEncrypted(self.headers.items[idx].value);
+        }
+        return false;
+    }
+
     pub fn isMessageRfc822(self: *const Part) bool {
         if (self.findHeader("Content-Type", 0)) |idx| {
             return headers.Header.isMessageRfc822(self.headers.items[idx].value);

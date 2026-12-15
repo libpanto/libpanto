@@ -147,6 +147,7 @@ pub const PantoDiagCode = enum(u32) {
     truncated_part = 12,
     invalid_base64 = 13,
     invalid_quoted_printable = 14,
+    invalid_part_count = 15,
     _,
 
     pub fn fromZig(code: types.DiagCode) PantoDiagCode {
@@ -166,6 +167,7 @@ pub const PantoDiagCode = enum(u32) {
             .truncated_part => .truncated_part,
             .invalid_base64 => .invalid_base64,
             .invalid_quoted_printable => .invalid_quoted_printable,
+            .invalid_part_count => .invalid_part_count,
         };
     }
 };
