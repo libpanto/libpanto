@@ -185,6 +185,10 @@ test "C ABI: parse mode, diag enums, parse flags, panto_parse_options_t, and pan
     try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_BASE64), @backingInt(abi.PantoDiagCode.invalid_base64));
     try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_QUOTED_PRINTABLE), @backingInt(abi.PantoDiagCode.invalid_quoted_printable));
     try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_PART_COUNT), @backingInt(abi.PantoDiagCode.invalid_part_count));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_MISSING_SECURITY_PARAM), @backingInt(abi.PantoDiagCode.missing_security_param));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_SECURITY_PARAM), @backingInt(abi.PantoDiagCode.invalid_security_param));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_SECURITY_PROTOCOL_MISMATCH), @backingInt(abi.PantoDiagCode.security_protocol_mismatch));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_UNSAFE_SIGNED_CTE), @backingInt(abi.PantoDiagCode.unsafe_signed_cte));
 
     try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_NONE), abi.PantoParseFlags.none);
     try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_RECURSIVE_MESSAGE), abi.PantoParseFlags.recursive_message);

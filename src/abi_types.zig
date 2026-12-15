@@ -148,6 +148,10 @@ pub const PantoDiagCode = enum(u32) {
     invalid_base64 = 13,
     invalid_quoted_printable = 14,
     invalid_part_count = 15,
+    missing_security_param = 16,
+    invalid_security_param = 17,
+    security_protocol_mismatch = 18,
+    unsafe_signed_cte = 19,
     _,
 
     pub fn fromZig(code: types.DiagCode) PantoDiagCode {
@@ -168,6 +172,10 @@ pub const PantoDiagCode = enum(u32) {
             .invalid_base64 => .invalid_base64,
             .invalid_quoted_printable => .invalid_quoted_printable,
             .invalid_part_count => .invalid_part_count,
+            .missing_security_param => .missing_security_param,
+            .invalid_security_param => .invalid_security_param,
+            .security_protocol_mismatch => .security_protocol_mismatch,
+            .unsafe_signed_cte => .unsafe_signed_cte,
         };
     }
 };

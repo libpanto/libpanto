@@ -155,7 +155,11 @@ enum {
     PANTO_DIAG_TRUNCATED_PART           = 12u,
     PANTO_DIAG_INVALID_BASE64           = 13u,
     PANTO_DIAG_INVALID_QUOTED_PRINTABLE = 14u,
-    PANTO_DIAG_INVALID_PART_COUNT       = 15u  /* RFC 1847 multipart/signed or multipart/encrypted != 2 parts */
+    PANTO_DIAG_INVALID_PART_COUNT       = 15u, /* RFC 1847 multipart/signed or multipart/encrypted != 2 parts */
+    PANTO_DIAG_MISSING_SECURITY_PARAM   = 16u, /* RFC 1847 missing required protocol/micalg parameter */
+    PANTO_DIAG_INVALID_SECURITY_PARAM   = 17u, /* RFC 1847 invalid protocol/micalg parameter syntax or value */
+    PANTO_DIAG_SECURITY_PROTOCOL_MISMATCH = 18u, /* RFC 1847 control/payload part Content-Type mismatch */
+    PANTO_DIAG_UNSAFE_SIGNED_CTE        = 19u  /* RFC 1847 / RFC 8551 8bit or binary CTE inside multipart/signed */
 };
 
 /**

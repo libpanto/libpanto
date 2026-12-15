@@ -67,6 +67,7 @@ const Validator = struct {
     cb: ?Callback,
     ctx: ?*anyopaque,
     stopped: bool = false,
+    in_signed_subtree: bool = false,
     first_error: ?Error = null,
     first_error_msg: []const u8 = "",
 
@@ -204,6 +205,18 @@ const Validator = struct {
             }
         }
 
+        // RFC 1847 Section 2.1 / RFC 8551 Section 3.1.3: signed content should be 7-bit safe.
+        if (self.in_signed_subtree and (cte == .eight_bit or cte == .binary)) {
+            self.emit(
+                .unsafe_signed_cte,
+                .warning,
+                part.header_span,
+                "multipart/signed content uses 8bit or binary CTE (RFC 1847 / RFC 8551)",
+                part,
+                null,
+            );
+        }
+
         switch (part.kind) {
             .leaf => self.validateLeafBody(part, cte),
             .message => {
@@ -314,6 +327,7 @@ const Validator = struct {
     }
 
     fn validateMultipart(self: *Validator, part: *const doclib.Part) void {
+        var is_signed = false;
         // RFC 2387: multipart/related should specify a `type` parameter.
         if (part.findHeader("Content-Type", 0)) |ct_idx| {
             const ct = part.headers.items[ct_idx];
@@ -328,9 +342,12 @@ const Validator = struct {
                 );
             }
 
-            if (headerlib.Header.isMultipartSigned(ct.value) or headerlib.Header.isMultipartEncrypted(ct.value)) {
+            is_signed = headerlib.Header.isMultipartSigned(ct.value);
+            const is_encrypted = headerlib.Header.isMultipartEncrypted(ct.value);
+
+            if (is_signed or is_encrypted) {
+                // RFC 1847 Sections 2.1 & 2.2: multipart/signed and multipart/encrypted must contain exactly 2 body parts.
                 if (part.children.items.len != 2) {
-                    // RFC 1847 Sections 2.1 & 2.2: multipart/signed and multipart/encrypted must contain exactly 2 body parts.
                     self.emit(
                         .invalid_part_count,
                         .err,
@@ -339,6 +356,149 @@ const Validator = struct {
                         part,
                         null,
                     );
+                }
+
+                if (is_signed) {
+                    // RFC 1847 Section 2.1: protocol and micalg are required on multipart/signed.
+                    // Note: boundary= is not required here when part.boundary is already set or auto-generated.
+                    var protocol_mt: ?headerlib.Header.MediaType = null;
+                    if (headerlib.Header.findParam(ct.value, "protocol")) |protocol_param| {
+                        if (!protocol_param.quoted or protocol_param.unterminated_quote) {
+                            self.emit(
+                                .invalid_security_param,
+                                .err,
+                                ct.span,
+                                "multipart/signed protocol parameter must be a quoted type/subtype (RFC 1847)",
+                                part,
+                                null,
+                            );
+                        }
+                        if (parseExactMediaType(protocol_param.value)) |mt| {
+                            protocol_mt = mt;
+                        } else {
+                            self.emit(
+                                .invalid_security_param,
+                                .err,
+                                ct.span,
+                                "multipart/signed protocol parameter must be a valid type/subtype (RFC 1847)",
+                                part,
+                                null,
+                            );
+                        }
+                    } else {
+                        self.emit(
+                            .missing_security_param,
+                            .err,
+                            ct.span,
+                            "multipart/signed missing required protocol parameter (RFC 1847)",
+                            part,
+                            null,
+                        );
+                    }
+
+                    if (headerlib.Header.findParam(ct.value, "micalg")) |micalg_param| {
+                        if (micalg_param.unterminated_quote or !isValidMicalgList(micalg_param.value)) {
+                            self.emit(
+                                .invalid_security_param,
+                                .err,
+                                ct.span,
+                                "multipart/signed micalg parameter must be a non-empty comma-separated list of tokens (RFC 1847)",
+                                part,
+                                null,
+                            );
+                        }
+                    } else {
+                        self.emit(
+                            .missing_security_param,
+                            .err,
+                            ct.span,
+                            "multipart/signed missing required micalg parameter (RFC 1847)",
+                            part,
+                            null,
+                        );
+                    }
+
+                    // RFC 1847 Section 2.1: second body part Content-Type must match protocol.
+                    if (part.children.items.len == 2) {
+                        if (protocol_mt) |expected_mt| {
+                            const child1 = part.children.items[1];
+                            if (!partMatchesMediaType(child1, expected_mt.typ, expected_mt.sub)) {
+                                self.emit(
+                                    .security_protocol_mismatch,
+                                    .err,
+                                    child1.header_span,
+                                    "multipart/signed second part Content-Type does not match protocol parameter (RFC 1847)",
+                                    child1,
+                                    null,
+                                );
+                            }
+                        }
+                    }
+                } else if (is_encrypted) {
+                    // RFC 1847 Section 2.2: protocol is required on multipart/encrypted.
+                    var protocol_mt: ?headerlib.Header.MediaType = null;
+                    if (headerlib.Header.findParam(ct.value, "protocol")) |protocol_param| {
+                        if (!protocol_param.quoted or protocol_param.unterminated_quote) {
+                            self.emit(
+                                .invalid_security_param,
+                                .err,
+                                ct.span,
+                                "multipart/encrypted protocol parameter must be a quoted type/subtype (RFC 1847)",
+                                part,
+                                null,
+                            );
+                        }
+                        if (parseExactMediaType(protocol_param.value)) |mt| {
+                            protocol_mt = mt;
+                        } else {
+                            self.emit(
+                                .invalid_security_param,
+                                .err,
+                                ct.span,
+                                "multipart/encrypted protocol parameter must be a valid type/subtype (RFC 1847)",
+                                part,
+                                null,
+                            );
+                        }
+                    } else {
+                        self.emit(
+                            .missing_security_param,
+                            .err,
+                            ct.span,
+                            "multipart/encrypted missing required protocol parameter (RFC 1847)",
+                            part,
+                            null,
+                        );
+                    }
+
+                    // RFC 1847 Section 2.2: first part must match protocol; second part must be application/octet-stream.
+                    if (part.children.items.len == 2) {
+                        if (protocol_mt) |expected_mt| {
+                            const child0 = part.children.items[0];
+                            if (!partMatchesMediaType(child0, expected_mt.typ, expected_mt.sub)) {
+                                self.emit(
+                                    .security_protocol_mismatch,
+                                    .err,
+                                    child0.header_span,
+                                    "multipart/encrypted first part Content-Type does not match protocol parameter (RFC 1847)",
+                                    child0,
+                                    null,
+                                );
+                            }
+                        }
+
+                        const child1 = part.children.items[1];
+                        if (!partMatchesMediaType(child1, "application", "octet-stream")) {
+                            self.emit(
+                                .security_protocol_mismatch,
+                                .err,
+                                child1.header_span,
+                                "multipart/encrypted second part Content-Type must be application/octet-stream (RFC 1847)",
+                                child1,
+                                null,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -416,11 +576,16 @@ const Validator = struct {
             }
         }
 
-        for (children) |child| {
+        for (children, 0..) |child, idx| {
             if (self.stopped) {
                 return;
             }
+            const prev_signed = self.in_signed_subtree;
+            if (is_signed and idx == 0) {
+                self.in_signed_subtree = true;
+            }
             self.validatePart(child);
+            self.in_signed_subtree = prev_signed;
         }
     }
 };
@@ -429,6 +594,37 @@ fn getContentId(part: *const doclib.Part) ?[]const u8 {
     const idx = part.findHeader("Content-ID", 0) orelse return null;
     const trimmed = std.mem.trim(u8, part.headers.items[idx].value, " \t\r\n");
     return if (trimmed.len == 0) null else trimmed;
+}
+
+/// Parse an exact `type "/" subtype` value with no trailing parameters or junk (RFC 1847 protocol).
+fn parseExactMediaType(value: []const u8) ?headerlib.Header.MediaType {
+    const trimmed = std.mem.trim(u8, value, " \t");
+    const mt = headerlib.Header.parseMediaType(trimmed) orelse return null;
+    if (mt.typ.len + 1 + mt.sub.len != trimmed.len or trimmed[mt.typ.len] != '/') {
+        return null;
+    }
+    return mt;
+}
+
+fn partMatchesMediaType(part: *const doclib.Part, expected_typ: []const u8, expected_sub: []const u8) bool {
+    const ct_idx = part.findHeader("Content-Type", 0) orelse return false;
+    const mt = headerlib.Header.parseMediaType(part.headers.items[ct_idx].value) orelse return false;
+    return std.ascii.eqlIgnoreCase(mt.typ, expected_typ) and std.ascii.eqlIgnoreCase(mt.sub, expected_sub);
+}
+
+/// Validate an RFC 1847 Section 2.1 `micalg` value: a non-empty comma-separated list of MIME tokens.
+fn isValidMicalgList(value: []const u8) bool {
+    if (value.len == 0) {
+        return false;
+    }
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |raw_part| {
+        const tok = headerlib.Header.singleToken(raw_part) orelse return false;
+        if (tok.len == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 test "validateDoc reports warnings and errors without mutating doc and supports early stop" {
@@ -794,7 +990,15 @@ test "validateDoc enforces RFC 1847 exact 2-part rule for multipart/signed and m
 
         for (0..tc.child_count) |i| {
             const child = try doc.createPart(.leaf);
-            try child.addHeader("Content-Type", "text/plain");
+            const child_ct = if (tc.expect_signed and i == 1)
+                "application/pkcs7-signature"
+            else if (tc.expect_encrypted and i == 0)
+                "application/pgp-encrypted"
+            else if (tc.expect_encrypted and i == 1)
+                "application/octet-stream"
+            else
+                "text/plain";
+            try child.addHeader("Content-Type", child_ct);
             try child.setBodyRaw("body", .seven_bit);
             try doc.root.insertChild(i, child);
         }
@@ -811,4 +1015,322 @@ test "validateDoc enforces RFC 1847 exact 2-part rule for multipart/signed and m
             try std.testing.expectEqual(@as(usize, 0), cap.count);
         }
     }
+}
+
+test "validateDoc validates RFC 1847 multipart/signed parameters and control part" {
+    const DiagCollector = struct {
+        codes: [16]types.DiagCode = undefined,
+        len: usize = 0,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.len < self.codes.len) {
+                self.codes[self.len] = diag.code;
+                self.len += 1;
+            }
+            return true;
+        }
+
+        fn contains(self: *const @This(), code: types.DiagCode) bool {
+            for (self.codes[0..self.len]) |c| {
+                if (c == code) return true;
+            }
+            return false;
+        }
+    };
+
+    const cases = [_]struct {
+        root_ct: []const u8,
+        child1_ct: ?[]const u8,
+        expected_diag: ?types.DiagCode,
+    }{
+        // Valid: single micalg + case-insensitive protocol match.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"APPLICATION/PKCS7-SIGNATURE\"; micalg=sha-256",
+            .child1_ct = "application/pkcs7-signature; name=\"smime.p7s\"",
+            .expected_diag = null,
+        },
+        // Valid: comma-separated micalg list.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=\"sha-256,sha-384\"",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = null,
+        },
+        // Missing protocol.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; micalg=sha-256",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .missing_security_param,
+        },
+        // Unquoted protocol.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=application/pkcs7-signature; micalg=sha-256",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Malformed protocol (not type/subtype).
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"not-a-mediatype\"; micalg=sha-256",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Malformed protocol (trailing parameters inside quoted string).
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature; foo=bar\"; micalg=sha-256",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Missing micalg.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .missing_security_param,
+        },
+        // Empty micalg.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=\"\"",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Trailing comma in micalg.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=\"sha-256,\"",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Empty middle element in micalg.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=\"sha-256,,sha-384\"",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Whitespace inside micalg token.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=\"sha 256\"",
+            .child1_ct = "application/pkcs7-signature",
+            .expected_diag = .invalid_security_param,
+        },
+        // Child 1 Content-Type mismatch.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256",
+            .child1_ct = "text/plain",
+            .expected_diag = .security_protocol_mismatch,
+        },
+        // Child 1 missing Content-Type.
+        .{
+            .root_ct = "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256",
+            .child1_ct = null,
+            .expected_diag = .security_protocol_mismatch,
+        },
+    };
+
+    for (cases) |tc| {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", tc.root_ct);
+        try doc.root.setBoundary("b1");
+
+        const c0 = try doc.createPart(.leaf);
+        try c0.addHeader("Content-Type", "text/plain");
+        try c0.setBodyRaw("hello", .seven_bit);
+        try doc.root.insertChild(0, c0);
+
+        const c1 = try doc.createPart(.leaf);
+        if (tc.child1_ct) |ct| {
+            try c1.addHeader("Content-Type", ct);
+        }
+        try c1.setBodyRaw("sig", .seven_bit);
+        try doc.root.insertChild(1, c1);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        if (tc.expected_diag) |expected| {
+            try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res.err);
+            try std.testing.expect(col.contains(expected));
+        } else {
+            try std.testing.expect(res.err == null);
+            try std.testing.expectEqual(@as(usize, 0), col.len);
+        }
+    }
+}
+
+test "validateDoc validates RFC 1847 multipart/encrypted parameters and child types" {
+    const DiagCollector = struct {
+        codes: [16]types.DiagCode = undefined,
+        len: usize = 0,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.len < self.codes.len) {
+                self.codes[self.len] = diag.code;
+                self.len += 1;
+            }
+            return true;
+        }
+
+        fn contains(self: *const @This(), code: types.DiagCode) bool {
+            for (self.codes[0..self.len]) |c| {
+                if (c == code) return true;
+            }
+            return false;
+        }
+    };
+
+    const cases = [_]struct {
+        root_ct: []const u8,
+        child0_ct: ?[]const u8,
+        child1_ct: ?[]const u8,
+        expected_diag: ?types.DiagCode,
+    }{
+        // Valid (case-insensitive).
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=\"APPLICATION/PGP-ENCRYPTED\"",
+            .child0_ct = "application/pgp-encrypted",
+            .child1_ct = "APPLICATION/OCTET-STREAM",
+            .expected_diag = null,
+        },
+        // Missing protocol.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"",
+            .child0_ct = "application/pgp-encrypted",
+            .child1_ct = "application/octet-stream",
+            .expected_diag = .missing_security_param,
+        },
+        // Unquoted protocol.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=application/pgp-encrypted",
+            .child0_ct = "application/pgp-encrypted",
+            .child1_ct = "application/octet-stream",
+            .expected_diag = .invalid_security_param,
+        },
+        // Malformed protocol.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=\"invalid\"",
+            .child0_ct = "application/pgp-encrypted",
+            .child1_ct = "application/octet-stream",
+            .expected_diag = .invalid_security_param,
+        },
+        // Child 0 mismatch.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .child0_ct = "text/plain",
+            .child1_ct = "application/octet-stream",
+            .expected_diag = .security_protocol_mismatch,
+        },
+        // Child 0 missing Content-Type.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .child0_ct = null,
+            .child1_ct = "application/octet-stream",
+            .expected_diag = .security_protocol_mismatch,
+        },
+        // Child 1 not application/octet-stream.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .child0_ct = "application/pgp-encrypted",
+            .child1_ct = "text/plain",
+            .expected_diag = .security_protocol_mismatch,
+        },
+        // Child 1 missing Content-Type.
+        .{
+            .root_ct = "multipart/encrypted; boundary=\"b1\"; protocol=\"application/pgp-encrypted\"",
+            .child0_ct = "application/pgp-encrypted",
+            .child1_ct = null,
+            .expected_diag = .security_protocol_mismatch,
+        },
+    };
+
+    for (cases) |tc| {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", tc.root_ct);
+        try doc.root.setBoundary("b1");
+
+        const c0 = try doc.createPart(.leaf);
+        if (tc.child0_ct) |ct| {
+            try c0.addHeader("Content-Type", ct);
+        }
+        try c0.setBodyRaw("Version: 1\r\n", .seven_bit);
+        try doc.root.insertChild(0, c0);
+
+        const c1 = try doc.createPart(.leaf);
+        if (tc.child1_ct) |ct| {
+            try c1.addHeader("Content-Type", ct);
+        }
+        try c1.setBodyRaw("ciphertext", .seven_bit);
+        try doc.root.insertChild(1, c1);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        if (tc.expected_diag) |expected| {
+            try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res.err);
+            try std.testing.expect(col.contains(expected));
+        } else {
+            try std.testing.expect(res.err == null);
+            try std.testing.expectEqual(@as(usize, 0), col.len);
+        }
+    }
+}
+
+test "validateDoc warns on 8bit or binary CTE inside multipart/signed child 0 subtree" {
+    const Capture = struct {
+        unsafe_count: usize = 0,
+        last_severity: types.DiagSeverity = .info,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (diag.code == .unsafe_signed_cte) {
+                self.unsafe_count += 1;
+                self.last_severity = diag.severity;
+            }
+            return true;
+        }
+    };
+
+    // Nested multipart inside child 0 containing an 8bit leaf and a binary leaf;
+    // child 1 (signature) uses binary CTE and must NOT trigger unsafe_signed_cte.
+    const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+    defer doc.destroy();
+    try doc.root.addHeader("MIME-Version", "1.0");
+    try doc.root.addHeader("Content-Type", "multipart/signed; boundary=\"outer\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256");
+    try doc.root.setBoundary("outer");
+
+    const inner = try doc.createPart(.multipart);
+    try inner.addHeader("Content-Type", "multipart/mixed; boundary=\"inner\"");
+    try inner.setBoundary("inner");
+
+    const leaf_8bit = try doc.createPart(.leaf);
+    try leaf_8bit.addHeader("Content-Type", "text/plain; charset=utf-8");
+    try leaf_8bit.addHeader("Content-Transfer-Encoding", "8bit");
+    try leaf_8bit.setBodyRaw("caf\xc3\xa9", .eight_bit);
+    try inner.insertChild(0, leaf_8bit);
+
+    const leaf_bin = try doc.createPart(.leaf);
+    try leaf_bin.addHeader("Content-Type", "application/octet-stream");
+    try leaf_bin.addHeader("Content-Transfer-Encoding", "binary");
+    try leaf_bin.setBodyRaw("\x00\x01\x02", .binary);
+    try inner.insertChild(1, leaf_bin);
+
+    const leaf_qp = try doc.createPart(.leaf);
+    try leaf_qp.addHeader("Content-Type", "text/plain; charset=utf-8");
+    try leaf_qp.addHeader("Content-Transfer-Encoding", "quoted-printable");
+    try leaf_qp.setBodyRaw("caf=C3=A9", .quoted_printable);
+    try inner.insertChild(2, leaf_qp);
+
+    try doc.root.insertChild(0, inner);
+
+    const sig = try doc.createPart(.leaf);
+    try sig.addHeader("Content-Type", "application/pkcs7-signature");
+    try sig.addHeader("Content-Transfer-Encoding", "binary");
+    try sig.setBodyRaw("\x30\x82", .binary);
+    try doc.root.insertChild(1, sig);
+
+    var cap = Capture{};
+    const res = validateDoc(doc, &Capture.cb, &cap);
+    // Warnings alone do not fail validation.
+    try std.testing.expect(res.err == null);
+    try std.testing.expectEqual(@as(usize, 2), cap.unsafe_count);
+    try std.testing.expectEqual(types.DiagSeverity.warning, cap.last_severity);
 }

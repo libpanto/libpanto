@@ -54,6 +54,10 @@ pub const DiagCode = enum {
     invalid_base64,
     invalid_quoted_printable,
     invalid_part_count,
+    missing_security_param,
+    invalid_security_param,
+    security_protocol_mismatch,
+    unsafe_signed_cte,
 };
 
 pub const Span = struct {
