@@ -568,43 +568,10 @@ pub const Serializer = struct {
     }
 
     fn validateHeaderValueForWrite(value: []const u8, line_ending: types.LineEnding) headerslib.Error!void {
-        if (line_ending == .preserve) {
-            return headerslib.Header.validateValue(value);
-        }
-
-        var i: usize = 0;
-        var has_non_ascii = false;
-        while (i < value.len) {
-            const c = value[i];
-            if (c == '\r' and i + 1 < value.len and value[i + 1] == '\n') {
-                if (i + 2 >= value.len or (value[i + 2] != ' ' and value[i + 2] != '\t')) {
-                    return headerslib.Error.InvalidHeader;
-                }
-                i += 2;
-                continue;
-            }
-            if (c == '\n') {
-                // Allow LF folding from leniently parsed messages when rewriting explicit EOLs,
-                // while still rejecting non-folding LF header injection.
-                if (i + 1 >= value.len or (value[i + 1] != ' ' and value[i + 1] != '\t')) {
-                    return headerslib.Error.InvalidHeader;
-                }
-                i += 1;
-                continue;
-            }
-            if (c >= 0x80) {
-                has_non_ascii = true;
-                i += 1;
-                continue;
-            }
-            if (c != '\t' and (c < 32 or c == 127)) {
-                return headerslib.Error.InvalidHeader;
-            }
-            i += 1;
-        }
-        if (has_non_ascii and !std.unicode.utf8ValidateSlice(value)) {
-            return headerslib.Error.InvalidHeader;
-        }
+        return if (line_ending == .preserve)
+            headerslib.Header.validateValue(value)
+        else
+            headerslib.Header.validateValueAllowLfFolding(value);
     }
 
     fn isTextLeafForEolNorm(part: *const doclib.Part) bool {

@@ -43,6 +43,17 @@ pub const Header = struct {
     /// folding, rejects ASCII control chars and DEL, and permits non-ASCII
     /// bytes only when the slice is valid UTF-8 (RFC 6532 Section 3.1).
     pub fn validateValue(value: []const u8) Error!void {
+        return validateValueImpl(value, false);
+    }
+
+    /// Like `validateValue()`, but also permits bare `\n` before `SP`/`HTAB`
+    /// folding (used by the serializer when rewriting explicit line endings on
+    /// leniently parsed messages).
+    pub fn validateValueAllowLfFolding(value: []const u8) Error!void {
+        return validateValueImpl(value, true);
+    }
+
+    fn validateValueImpl(value: []const u8, allow_lf_folding: bool) Error!void {
         var i: usize = 0;
         var has_non_ascii = false;
         while (i < value.len) {
@@ -53,6 +64,14 @@ pub const Header = struct {
                     return Error.InvalidHeader;
                 }
                 i += 2;
+                continue;
+            }
+
+            if (allow_lf_folding and c == '\n') {
+                if (i + 1 >= value.len or (value[i + 1] != ' ' and value[i + 1] != '\t')) {
+                    return Error.InvalidHeader;
+                }
+                i += 1;
                 continue;
             }
 
@@ -742,6 +761,14 @@ test "Header.validateValue allows valid folding and blocks header injection" {
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("bare\nlf"));
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("trailing\r\n"));
     try std.testing.expectError(Error.InvalidHeader, Header.validateValue("text/plain\r\nBcc: attacker@evil.com"));
+
+    try Header.validateValueAllowLfFolding("text/plain;\n charset=\"utf-8\"\n\t; a=1");
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValueAllowLfFolding("bare\nlf"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValueAllowLfFolding("trailing\n"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValueAllowLfFolding("ok\nEvil: 1"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValueAllowLfFolding("bare\rcr"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValueAllowLfFolding("null\x00byte"));
+    try std.testing.expectError(Error.InvalidHeader, Header.validateValueAllowLfFolding("bad\xffutf8"));
 }
 
 test "Header.unfold and eqlIgnoreCase" {
