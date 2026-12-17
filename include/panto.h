@@ -159,7 +159,69 @@ enum {
     PANTO_DIAG_MISSING_SECURITY_PARAM   = 16u, /* RFC 1847 missing required protocol/micalg parameter */
     PANTO_DIAG_INVALID_SECURITY_PARAM   = 17u, /* RFC 1847 invalid protocol/micalg parameter syntax or value */
     PANTO_DIAG_SECURITY_PROTOCOL_MISMATCH = 18u, /* RFC 1847 control/payload part Content-Type mismatch */
-    PANTO_DIAG_UNSAFE_SIGNED_CTE        = 19u  /* RFC 1847 / RFC 8551 8bit or binary CTE inside multipart/signed */
+    PANTO_DIAG_UNSAFE_SIGNED_CTE        = 19u, /* RFC 1847 / RFC 8551 8bit or binary CTE inside multipart/signed */
+    PANTO_DIAG_LEGACY_SMIME_MEDIA_TYPE  = 20u, /* RFC 8551 legacy application/x-pkcs7-* media type */
+    PANTO_DIAG_INVALID_SMIME_TYPE       = 21u, /* RFC 8551 / RFC 7114 unrecognized smime-type parameter value */
+    PANTO_DIAG_UNKNOWN_MICALG           = 22u, /* RFC 8551 historical or unrecognized S/MIME micalg token */
+    PANTO_DIAG_INVALID_HP_PARAM         = 23u, /* RFC 9788 invalid hp or hp-legacy-display parameter */
+    PANTO_DIAG_MALFORMED_HP_OUTER       = 24u  /* RFC 9788 malformed or misplaced HP-Outer header field */
+};
+
+/**
+ * Classification of an S/MIME or RFC 1847 MIME entity.
+ */
+typedef uint32_t panto_smime_kind_t;
+enum {
+    PANTO_SMIME_NONE                = 0u,
+    PANTO_SMIME_MULTIPART_SIGNED    = 1u,
+    PANTO_SMIME_MULTIPART_ENCRYPTED = 2u,
+    PANTO_SMIME_PKCS7_MIME          = 3u,
+    PANTO_SMIME_PKCS7_SIGNATURE     = 4u
+};
+
+/**
+ * RFC 8551 / RFC 7114 smime-type parameter values for application/pkcs7-mime.
+ */
+typedef uint32_t panto_smime_type_t;
+enum {
+    PANTO_SMIME_TYPE_NONE                = 0u,
+    PANTO_SMIME_TYPE_ENVELOPED_DATA      = 1u,
+    PANTO_SMIME_TYPE_SIGNED_DATA         = 2u,
+    PANTO_SMIME_TYPE_CERTS_ONLY          = 3u,
+    PANTO_SMIME_TYPE_COMPRESSED_DATA     = 4u,
+    PANTO_SMIME_TYPE_AUTH_ENVELOPED_DATA = 5u,
+    PANTO_SMIME_TYPE_UNKNOWN             = 6u
+};
+
+/**
+ * Byte-extraction mode for multipart/signed Child 0 verification input.
+ */
+typedef uint32_t panto_signed_bytes_mode_t;
+enum {
+    PANTO_SIGNED_BYTES_WIRE           = 0u, /* exact wire bytes (zero-copy raw span when clean) */
+    PANTO_SIGNED_BYTES_CANONICAL_CRLF = 1u  /* CRLF-normalized headers and text entities */
+};
+
+/**
+ * RFC 9788 Header Protection mode identified on a cryptographic payload.
+ */
+typedef uint32_t panto_hp_mode_t;
+enum {
+    PANTO_HP_NONE           = 0u,
+    PANTO_HP_CLEAR          = 1u, /* hp="clear" */
+    PANTO_HP_CIPHER         = 2u, /* hp="cipher" */
+    PANTO_HP_LEGACY_RFC8551 = 3u  /* RFC 9788 Section 4.10.1 wrapped message/rfc822 fallback */
+};
+
+/**
+ * Effective RFC 9788 Section 4.3 protection state for a single header field.
+ */
+typedef uint32_t panto_hp_state_t;
+enum {
+    PANTO_HP_STATE_UNPROTECTED          = 0u,
+    PANTO_HP_STATE_SIGNED_ONLY          = 1u,
+    PANTO_HP_STATE_ENCRYPTED_ONLY       = 2u,
+    PANTO_HP_STATE_SIGNED_AND_ENCRYPTED = 3u
 };
 
 /**

@@ -189,6 +189,11 @@ test "C ABI: parse mode, diag enums, parse flags, panto_parse_options_t, and pan
     try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_SECURITY_PARAM), @backingInt(abi.PantoDiagCode.invalid_security_param));
     try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_SECURITY_PROTOCOL_MISMATCH), @backingInt(abi.PantoDiagCode.security_protocol_mismatch));
     try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_UNSAFE_SIGNED_CTE), @backingInt(abi.PantoDiagCode.unsafe_signed_cte));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_LEGACY_SMIME_MEDIA_TYPE), @backingInt(abi.PantoDiagCode.legacy_smime_media_type));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_SMIME_TYPE), @backingInt(abi.PantoDiagCode.invalid_smime_type));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_UNKNOWN_MICALG), @backingInt(abi.PantoDiagCode.unknown_micalg));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_INVALID_HP_PARAM), @backingInt(abi.PantoDiagCode.invalid_hp_param));
+    try std.testing.expectEqual(@as(u32, c.PANTO_DIAG_MALFORMED_HP_OUTER), @backingInt(abi.PantoDiagCode.malformed_hp_outer));
 
     try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_NONE), abi.PantoParseFlags.none);
     try std.testing.expectEqual(@as(u32, c.PANTO_PARSE_FLAG_RECURSIVE_MESSAGE), abi.PantoParseFlags.recursive_message);
@@ -235,4 +240,63 @@ test "C ABI: every panto_* function in panto.h resolves to an exported symbol" {
         }
     }
     try std.testing.expect(fn_count >= 64);
+}
+
+test "C ABI: S/MIME and Header Protection enums match layout, values, and conversions" {
+    try std.testing.expectEqual(@sizeOf(c.panto_smime_kind_t), @sizeOf(abi.PantoSmimeKind));
+    try std.testing.expectEqual(@alignOf(c.panto_smime_kind_t), @alignOf(abi.PantoSmimeKind));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_NONE), @backingInt(abi.PantoSmimeKind.none));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_MULTIPART_SIGNED), @backingInt(abi.PantoSmimeKind.multipart_signed));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_MULTIPART_ENCRYPTED), @backingInt(abi.PantoSmimeKind.multipart_encrypted));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_PKCS7_MIME), @backingInt(abi.PantoSmimeKind.pkcs7_mime));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_PKCS7_SIGNATURE), @backingInt(abi.PantoSmimeKind.pkcs7_signature));
+    try std.testing.expect(abi.PantoSmimeKind.toZig(@fromBackingInt(@intCast(999))) == null);
+    for ([_]abi.PantoSmimeKind{ .none, .multipart_signed, .multipart_encrypted, .pkcs7_mime, .pkcs7_signature }) |v| {
+        try std.testing.expectEqual(v, abi.PantoSmimeKind.fromZig(v.toZig().?));
+    }
+
+    try std.testing.expectEqual(@sizeOf(c.panto_smime_type_t), @sizeOf(abi.PantoSmimeType));
+    try std.testing.expectEqual(@alignOf(c.panto_smime_type_t), @alignOf(abi.PantoSmimeType));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_NONE), @backingInt(abi.PantoSmimeType.none));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_ENVELOPED_DATA), @backingInt(abi.PantoSmimeType.enveloped_data));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_SIGNED_DATA), @backingInt(abi.PantoSmimeType.signed_data));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_CERTS_ONLY), @backingInt(abi.PantoSmimeType.certs_only));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_COMPRESSED_DATA), @backingInt(abi.PantoSmimeType.compressed_data));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_AUTH_ENVELOPED_DATA), @backingInt(abi.PantoSmimeType.auth_enveloped_data));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SMIME_TYPE_UNKNOWN), @backingInt(abi.PantoSmimeType.unknown));
+    try std.testing.expect(abi.PantoSmimeType.toZig(@fromBackingInt(@intCast(999))) == null);
+    for ([_]abi.PantoSmimeType{ .none, .enveloped_data, .signed_data, .certs_only, .compressed_data, .auth_enveloped_data, .unknown }) |v| {
+        try std.testing.expectEqual(v, abi.PantoSmimeType.fromZig(v.toZig().?));
+    }
+
+    try std.testing.expectEqual(@sizeOf(c.panto_signed_bytes_mode_t), @sizeOf(abi.PantoSignedBytesMode));
+    try std.testing.expectEqual(@alignOf(c.panto_signed_bytes_mode_t), @alignOf(abi.PantoSignedBytesMode));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SIGNED_BYTES_WIRE), @backingInt(abi.PantoSignedBytesMode.wire));
+    try std.testing.expectEqual(@as(u32, c.PANTO_SIGNED_BYTES_CANONICAL_CRLF), @backingInt(abi.PantoSignedBytesMode.canonical_crlf));
+    try std.testing.expect(abi.PantoSignedBytesMode.toZig(@fromBackingInt(@intCast(999))) == null);
+    for ([_]abi.PantoSignedBytesMode{ .wire, .canonical_crlf }) |v| {
+        try std.testing.expectEqual(v, abi.PantoSignedBytesMode.fromZig(v.toZig().?));
+    }
+
+    try std.testing.expectEqual(@sizeOf(c.panto_hp_mode_t), @sizeOf(abi.PantoHpMode));
+    try std.testing.expectEqual(@alignOf(c.panto_hp_mode_t), @alignOf(abi.PantoHpMode));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_NONE), @backingInt(abi.PantoHpMode.none));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_CLEAR), @backingInt(abi.PantoHpMode.clear));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_CIPHER), @backingInt(abi.PantoHpMode.cipher));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_LEGACY_RFC8551), @backingInt(abi.PantoHpMode.legacy_rfc8551));
+    try std.testing.expect(abi.PantoHpMode.toZig(@fromBackingInt(@intCast(999))) == null);
+    for ([_]abi.PantoHpMode{ .none, .clear, .cipher, .legacy_rfc8551 }) |v| {
+        try std.testing.expectEqual(v, abi.PantoHpMode.fromZig(v.toZig().?));
+    }
+
+    try std.testing.expectEqual(@sizeOf(c.panto_hp_state_t), @sizeOf(abi.PantoHpState));
+    try std.testing.expectEqual(@alignOf(c.panto_hp_state_t), @alignOf(abi.PantoHpState));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_STATE_UNPROTECTED), @backingInt(abi.PantoHpState.unprotected));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_STATE_SIGNED_ONLY), @backingInt(abi.PantoHpState.signed_only));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_STATE_ENCRYPTED_ONLY), @backingInt(abi.PantoHpState.encrypted_only));
+    try std.testing.expectEqual(@as(u32, c.PANTO_HP_STATE_SIGNED_AND_ENCRYPTED), @backingInt(abi.PantoHpState.signed_and_encrypted));
+    try std.testing.expect(abi.PantoHpState.toZig(@fromBackingInt(@intCast(999))) == null);
+    for ([_]abi.PantoHpState{ .unprotected, .signed_only, .encrypted_only, .signed_and_encrypted }) |v| {
+        try std.testing.expectEqual(v, abi.PantoHpState.fromZig(v.toZig().?));
+    }
 }
