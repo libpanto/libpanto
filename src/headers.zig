@@ -259,39 +259,127 @@ pub const Header = struct {
         };
     }
 
+    fn hasMediaType(value: []const u8, expected_typ: []const u8, expected_sub: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, expected_typ) and std.ascii.eqlIgnoreCase(mt.sub, expected_sub);
+    }
+
     pub fn isMultipart(value: []const u8) bool {
         const mt = parseMediaType(value) orelse return false;
         return std.ascii.eqlIgnoreCase(mt.typ, "multipart");
     }
 
     pub fn isMultipartRelated(value: []const u8) bool {
-        const mt = parseMediaType(value) orelse return false;
-        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "related");
+        return hasMediaType(value, "multipart", "related");
     }
 
     pub fn isMultipartDigest(value: []const u8) bool {
-        const mt = parseMediaType(value) orelse return false;
-        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "digest");
+        return hasMediaType(value, "multipart", "digest");
     }
 
     pub fn isMessageRfc822(value: []const u8) bool {
-        const mt = parseMediaType(value) orelse return false;
-        return std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "rfc822");
+        return hasMediaType(value, "message", "rfc822");
     }
 
     pub fn isMultipartSigned(value: []const u8) bool {
-        const mt = parseMediaType(value) orelse return false;
-        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "signed");
+        return hasMediaType(value, "multipart", "signed");
     }
 
     pub fn isMultipartEncrypted(value: []const u8) bool {
-        const mt = parseMediaType(value) orelse return false;
-        return std.ascii.eqlIgnoreCase(mt.typ, "multipart") and std.ascii.eqlIgnoreCase(mt.sub, "encrypted");
+        return hasMediaType(value, "multipart", "encrypted");
     }
 
     pub fn isMessageGlobal(value: []const u8) bool {
+        return hasMediaType(value, "message", "global");
+    }
+
+    pub fn isPkcs7Mime(value: []const u8) bool {
+        return hasMediaType(value, "application", "pkcs7-mime");
+    }
+
+    pub fn isPkcs7Signature(value: []const u8) bool {
+        return hasMediaType(value, "application", "pkcs7-signature");
+    }
+
+    pub fn isLegacyPkcs7Mime(value: []const u8) bool {
+        return hasMediaType(value, "application", "x-pkcs7-mime");
+    }
+
+    pub fn isLegacyPkcs7Signature(value: []const u8) bool {
+        return hasMediaType(value, "application", "x-pkcs7-signature");
+    }
+
+    pub fn isAnyPkcs7Mime(value: []const u8) bool {
         const mt = parseMediaType(value) orelse return false;
-        return std.ascii.eqlIgnoreCase(mt.typ, "message") and std.ascii.eqlIgnoreCase(mt.sub, "global");
+        return std.ascii.eqlIgnoreCase(mt.typ, "application") and
+            (std.ascii.eqlIgnoreCase(mt.sub, "pkcs7-mime") or std.ascii.eqlIgnoreCase(mt.sub, "x-pkcs7-mime"));
+    }
+
+    pub fn isAnyPkcs7Signature(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "application") and
+            (std.ascii.eqlIgnoreCase(mt.sub, "pkcs7-signature") or std.ascii.eqlIgnoreCase(mt.sub, "x-pkcs7-signature"));
+    }
+
+    pub fn isTextPlain(value: []const u8) bool {
+        return hasMediaType(value, "text", "plain");
+    }
+
+    pub fn isTextHtml(value: []const u8) bool {
+        return hasMediaType(value, "text", "html");
+    }
+
+    pub fn isTextMediaType(value: []const u8) bool {
+        const mt = parseMediaType(value) orelse return false;
+        return std.ascii.eqlIgnoreCase(mt.typ, "text");
+    }
+
+    /// Parse the disposition-type token from a Content-Disposition header value
+    /// (RFC 2183), skipping CFWS/comments and returning `null` if empty or
+    /// followed by non-semicolon trailing tokens.
+    pub fn parseDispositionType(value: []const u8) ?[]const u8 {
+        const start = skipCfws(value, 0);
+        var end = start;
+        while (end < value.len and isTokenChar(value[end])) {
+            end += 1;
+        }
+        if (end == start) {
+            return null;
+        }
+        const after = skipCfws(value, end);
+        if (after < value.len and value[after] != ';') {
+            return null;
+        }
+        return value[start..end];
+    }
+
+    /// Extract a parameter value by name, unescaping RFC 5322 quoted-pair
+    /// sequences when present or falling back to RFC 2231 extended/continued
+    /// parameter decoding. Returns a zero-copy slice into `raw_value` when no
+    /// transformation is required.
+    pub fn extractParamValue(
+        allocator: std.mem.Allocator,
+        raw_value: []const u8,
+        param_name: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        if (findParam(raw_value, param_name)) |param| {
+            if (param.quoted and param.has_escaped_chars) {
+                return try unescapeQuoted(allocator, param.value);
+            }
+            return param.value;
+        }
+        if (try decodeRfc2231Param(allocator, raw_value, param_name)) |ext| {
+            return ext.value;
+        }
+        return null;
+    }
+
+    /// Case-insensitive suffix check requiring a non-empty stem before `ext_with_dot`.
+    pub fn hasFileExtensionIgnoreCase(filename: []const u8, ext_with_dot: []const u8) bool {
+        if (ext_with_dot.len == 0 or filename.len <= ext_with_dot.len) {
+            return false;
+        }
+        return std.ascii.eqlIgnoreCase(filename[filename.len - ext_with_dot.len ..], ext_with_dot);
     }
 
     /// Find a Content-Type parameter (`; name=value`) by case-insensitive name,
@@ -715,6 +803,10 @@ test "fuzz Header structured scanners, validateValue, and unfold" {
             Header.validateValue(input) catch {};
             _ = Header.singleToken(input);
             _ = Header.parseMediaType(input);
+            _ = Header.parseDispositionType(input);
+            _ = Header.isAnyPkcs7Mime(input);
+            _ = Header.isAnyPkcs7Signature(input);
+            _ = Header.hasFileExtensionIgnoreCase(input, ".p7m");
             _ = Header.findParam(input, "boundary");
             _ = Header.findParam(input, "type");
 
@@ -769,4 +861,80 @@ test "Header.decodeRfc2231Param handles extended values and continuations (RFC 2
     // Malformed RFC 2231 (missing single quotes or bad %XX) returns null
     try std.testing.expect((try Header.decodeRfc2231Param(a, "multipart/mixed; boundary*=no-quotes", "boundary")) == null);
     try std.testing.expect((try Header.decodeRfc2231Param(a, "multipart/mixed; boundary*=utf-8''bad%ZZhex", "boundary")) == null);
+}
+
+test "Header S/MIME media types, Content-Disposition, extractParamValue, and extensions" {
+    // S/MIME and text media type predicates
+    try std.testing.expect(Header.isPkcs7Mime("APPLICATION/PKCS7-MIME; smime-type=enveloped-data"));
+    try std.testing.expect(!Header.isPkcs7Mime("application/x-pkcs7-mime"));
+    try std.testing.expect(Header.isLegacyPkcs7Mime("application/x-pkcs7-mime; name=\"smime.p7m\""));
+    try std.testing.expect(Header.isAnyPkcs7Mime("application/pkcs7-mime"));
+    try std.testing.expect(Header.isAnyPkcs7Mime("application/x-pkcs7-mime"));
+    try std.testing.expect(!Header.isAnyPkcs7Mime("application/octet-stream"));
+
+    try std.testing.expect(Header.isPkcs7Signature("application/pkcs7-signature; name=smime.p7s"));
+    try std.testing.expect(!Header.isPkcs7Signature("application/x-pkcs7-signature"));
+    try std.testing.expect(Header.isLegacyPkcs7Signature("Application/X-PKCS7-Signature"));
+    try std.testing.expect(Header.isAnyPkcs7Signature("application/pkcs7-signature"));
+    try std.testing.expect(Header.isAnyPkcs7Signature("application/x-pkcs7-signature"));
+    try std.testing.expect(!Header.isAnyPkcs7Signature("text/plain"));
+
+    try std.testing.expect(Header.isTextPlain("(c) text / plain ; charset=utf-8"));
+    try std.testing.expect(!Header.isTextPlain("text/html"));
+    try std.testing.expect(Header.isTextHtml("TEXT/HTML; charset=utf-8"));
+    try std.testing.expect(!Header.isTextHtml("text/plain"));
+    try std.testing.expect(Header.isTextMediaType("text/plain"));
+    try std.testing.expect(Header.isTextMediaType("text/html"));
+    try std.testing.expect(Header.isTextMediaType("text/calendar"));
+    try std.testing.expect(!Header.isTextMediaType("application/pkcs7-mime"));
+
+    // Content-Disposition type parsing (RFC 2183)
+    try std.testing.expectEqualStrings("attachment", Header.parseDispositionType("attachment; filename=\"smime.p7s\"").?);
+    try std.testing.expectEqualStrings("inline", Header.parseDispositionType("(comment) inline ; filename=a.txt").?);
+    try std.testing.expectEqualStrings("INLINE", Header.parseDispositionType("  INLINE  ").?);
+    try std.testing.expect(Header.parseDispositionType("; filename=x") == null);
+    try std.testing.expect(Header.parseDispositionType("") == null);
+    try std.testing.expect(Header.parseDispositionType("attachment extra") == null);
+
+    // extractParamValue: zero-copy fast path, quoted-pair unescaping, and RFC 2231 fallback
+    const plain_hdr = "Content-Disposition: attachment; filename=\"smime.p7m\"";
+    const plain_val = (try Header.extractParamValue(std.testing.allocator, plain_hdr, "filename")).?;
+    try std.testing.expectEqualStrings("smime.p7m", plain_val);
+    const plain_start = @intFromPtr(plain_hdr.ptr);
+    const plain_end = plain_start + plain_hdr.len;
+    try std.testing.expect(@intFromPtr(plain_val.ptr) >= plain_start and @intFromPtr(plain_val.ptr) < plain_end);
+
+    const escaped_val = (try Header.extractParamValue(
+        std.testing.allocator,
+        "attachment; filename=\"s\\\"mime.p7m\"",
+        "filename",
+    )).?;
+    defer std.testing.allocator.free(escaped_val);
+    try std.testing.expectEqualStrings("s\"mime.p7m", escaped_val);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ext_val = (try Header.extractParamValue(
+        arena.allocator(),
+        "attachment; filename*=utf-8''smime.p7m",
+        "filename",
+    )).?;
+    try std.testing.expectEqualStrings("smime.p7m", ext_val);
+
+    const cont_val = (try Header.extractParamValue(
+        arena.allocator(),
+        "attachment; filename*0=\"smime.\"; filename*1=\"p7m\"",
+        "filename",
+    )).?;
+    try std.testing.expectEqualStrings("smime.p7m", cont_val);
+
+    try std.testing.expect((try Header.extractParamValue(std.testing.allocator, "attachment; size=10", "filename")) == null);
+
+    // Case-insensitive extension check
+    try std.testing.expect(Header.hasFileExtensionIgnoreCase("smime.P7M", ".p7m"));
+    try std.testing.expect(Header.hasFileExtensionIgnoreCase("a.p7s", ".p7s"));
+    try std.testing.expect(!Header.hasFileExtensionIgnoreCase(".p7m", ".p7m"));
+    try std.testing.expect(!Header.hasFileExtensionIgnoreCase("", ".p7m"));
+    try std.testing.expect(!Header.hasFileExtensionIgnoreCase("smime.p7m", ""));
+    try std.testing.expect(!Header.hasFileExtensionIgnoreCase("smime.txt", ".p7m"));
 }
