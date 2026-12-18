@@ -16,6 +16,8 @@ const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
 const parserlib = @import("parser.zig");
 const serializerlib = @import("serializer.zig");
+const smimelib = @import("smime.zig");
+const hplib = @import("hp.zig");
 const validatelib = @import("validate.zig");
 const writerlib = @import("writer.zig");
 
@@ -26,6 +28,11 @@ pub const PantoLineEnding = types.PantoLineEnding;
 pub const PantoParseMode = types.PantoParseMode;
 pub const PantoDiagSeverity = types.PantoDiagSeverity;
 pub const PantoDiagCode = types.PantoDiagCode;
+pub const PantoSmimeKind = types.PantoSmimeKind;
+pub const PantoSmimeType = types.PantoSmimeType;
+pub const PantoSignedBytesMode = types.PantoSignedBytesMode;
+pub const PantoHpMode = types.PantoHpMode;
+pub const PantoHpState = types.PantoHpState;
 pub const PantoParseFlags = types.PantoParseFlags;
 pub const PantoParseOptions = types.PantoParseOptions;
 pub const PantoWriteFlags = types.PantoWriteFlags;
@@ -41,6 +48,14 @@ pub const PantoSpan = types.PantoSpan;
 pub const PantoError = types.PantoError;
 pub const PantoAllocator = types.PantoAllocator;
 pub const PantoWriter = types.PantoWriter;
+pub const PantoSmimeInfo = types.PantoSmimeInfo;
+pub const PantoSigningPrepOptions = types.PantoSigningPrepOptions;
+pub const PantoWrapSignedOptions = types.PantoWrapSignedOptions;
+pub const PantoWrapPkcs7Options = types.PantoWrapPkcs7Options;
+pub const PantoWrapEncryptedOptions = types.PantoWrapEncryptedOptions;
+pub const PantoHpInfo = types.PantoHpInfo;
+pub const PantoHpHeader = types.PantoHpHeader;
+pub const PantoHpComposeOptions = types.PantoHpComposeOptions;
 
 fn docToOpaque(d: *doclib.Document) *PantoDoc {
     return @ptrCast(d);
@@ -148,6 +163,86 @@ export fn panto_write_options_init(opts: ?*PantoWriteOptions) void {
         .struct_size = @sizeOf(PantoWriteOptions),
         .flags = PantoWriteFlags.lossless,
         .line_ending = .preserve,
+    };
+}
+
+export fn panto_smime_info_init(info: ?*PantoSmimeInfo) void {
+    const out = info orelse return;
+    out.* = .{
+        .struct_size = @sizeOf(PantoSmimeInfo),
+        .kind = .none,
+        .smime_type = .none,
+        .smime_type_raw = PantoSlice.empty,
+        .protocol = PantoSlice.empty,
+        .micalg_raw = PantoSlice.empty,
+        .filename = PantoSlice.empty,
+        .is_legacy_media_type = false,
+        .detected_by_filename = false,
+        .signed_part = null,
+        .control_part = null,
+        .payload_part = null,
+    };
+}
+
+export fn panto_signing_prep_options_init(opts: ?*PantoSigningPrepOptions) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoSigningPrepOptions),
+        .require_7bit = true,
+        .protect_mta_mangling = true,
+    };
+}
+
+export fn panto_wrap_signed_options_init(opts: ?*PantoWrapSignedOptions) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoWrapSignedOptions),
+        .micalg = PantoSlice.empty,
+        .protocol = PantoSlice.fromSlice("application/pkcs7-signature"),
+        .sig_filename = PantoSlice.fromSlice("smime.p7s"),
+        .boundary = PantoSlice.empty,
+    };
+}
+
+export fn panto_wrap_pkcs7_options_init(opts: ?*PantoWrapPkcs7Options) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoWrapPkcs7Options),
+        .smime_type = .none,
+        .filename = PantoSlice.empty,
+    };
+}
+
+export fn panto_wrap_encrypted_options_init(opts: ?*PantoWrapEncryptedOptions) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoWrapEncryptedOptions),
+        .protocol = PantoSlice.empty,
+        .boundary = PantoSlice.empty,
+    };
+}
+
+export fn panto_hp_info_init(info: ?*PantoHpInfo) void {
+    const out = info orelse return;
+    out.* = .{
+        .struct_size = @sizeOf(PantoHpInfo),
+        .mode = .none,
+        .protected_headers_part = null,
+        .body_part = null,
+        .has_hp_outer = false,
+    };
+}
+
+export fn panto_hp_compose_options_init(opts: ?*PantoHpComposeOptions) void {
+    const o = opts orelse return;
+    o.* = .{
+        .struct_size = @sizeOf(PantoHpComposeOptions),
+        .is_encrypted = false,
+        .orig_headers = null,
+        .orig_header_count = 0,
+        .outer_headers = null,
+        .outer_header_count = 0,
+        .add_plain_legacy_display = false,
     };
 }
 
@@ -1347,6 +1442,563 @@ fn setError(err: ?*PantoError, code: PantoStatus, msg: []const u8) PantoStatus {
     return code;
 }
 
+// ========================================================================= //
+//  S/MIME Inspection, Preparation & Container Composition                   //
+// ========================================================================= //
+
+fn mapWriterInitError(err: ?*PantoError, e: error{ AbiMismatch, InvalidArgument }) PantoStatus {
+    return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid writer struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "write callback is null"),
+    };
+}
+
+fn mapSmimeError(err: ?*PantoError, e: smimelib.Error, write_status: PantoStatus) PantoStatus {
+    return switch (e) {
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid argument"),
+        error.InvalidState => setError(err, .err_invalid_state, "invalid entity or tree state"),
+        error.InvalidSyntax => setError(err, .err_syntax, "MIME syntax error"),
+        error.NotSignedPart => setError(err, .err_invalid_state, "part is not a valid multipart/signed entity"),
+        error.EncodingViolation => setError(err, .err_encoding_violation, "Content-Transfer-Encoding violation"),
+        error.UnsupportedEncoding => setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding"),
+        error.BoundaryCollision => setError(err, .err_boundary_collision, "multipart boundary collision"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+        error.WriteFailed => setError(err, write_status, "write callback failed"),
+    };
+}
+
+fn mapHpError(err: ?*PantoError, e: hplib.Error) PantoStatus {
+    return switch (e) {
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid argument"),
+        error.InvalidHeader => setError(err, .err_invalid_header, "invalid header name or value"),
+        error.InvalidState => setError(err, .err_invalid_state, "invalid entity or tree state"),
+        error.UnsupportedEncoding => setError(err, .err_unsupported_encoding, "unsupported Content-Transfer-Encoding"),
+        error.EncodingViolation => setError(err, .err_encoding_violation, "Content-Transfer-Encoding violation"),
+        error.InvalidSyntax => setError(err, .err_syntax, "MIME syntax error"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+        error.WriteFailed => setError(err, .err_io, "I/O callback error"),
+    };
+}
+
+fn collectSmimeToBytes(
+    allocator: ?*const PantoAllocator,
+    out: *PantoBytes,
+    err: ?*PantoError,
+    part: *const doclib.Part,
+    mode: ?@import("types.zig").SignedBytesMode,
+) PantoStatus {
+    const backing = alloclib.BackingAllocator.init(allocator) catch |e| {
+        return mapAllocError(err, e);
+    };
+    defer backing.deinit();
+
+    var collect: std.Io.Writer.Allocating = .init(backing.allocator());
+    defer collect.deinit();
+
+    const res = if (mode) |m|
+        smimelib.writeSignedBytes(part, m, &collect.writer)
+    else
+        smimelib.serializeForSigning(part, &collect.writer);
+
+    res catch |e| return mapSmimeError(err, e, .err_oom);
+
+    out.* = allocOwnedBytes(&backing, collect.written()) catch {
+        return setError(err, .err_oom, "out of memory");
+    };
+    return .ok;
+}
+
+export fn panto_smime_inspect_part(
+    part: ?*const PantoPart,
+    out_info: ?*PantoSmimeInfo,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_info orelse {
+        return setError(err, .err_invalid_arg, "out_info is null");
+    };
+    if (out.struct_size != @sizeOf(PantoSmimeInfo)) {
+        return setError(err, .err_abi_mismatch, "invalid smime info struct_size");
+    }
+    panto_smime_info_init(out);
+
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const p = partFromOpaqueConst(p_raw);
+    if (p.destroyed) {
+        return setError(err, .err_invalid_state, "part is destroyed");
+    }
+
+    const info = smimelib.inspectPart(p);
+    out.* = .{
+        .struct_size = @sizeOf(PantoSmimeInfo),
+        .kind = PantoSmimeKind.fromZig(info.kind),
+        .smime_type = PantoSmimeType.fromZig(info.smime_type),
+        .smime_type_raw = PantoSlice.fromSlice(info.smime_type_raw),
+        .protocol = PantoSlice.fromSlice(info.protocol),
+        .micalg_raw = PantoSlice.fromSlice(info.micalg_raw),
+        .filename = PantoSlice.fromSlice(info.filename),
+        .is_legacy_media_type = info.is_legacy_media_type,
+        .detected_by_filename = info.detected_by_filename,
+        .signed_part = if (info.signed_part) |sp| partToOpaqueConst(sp) else null,
+        .control_part = if (info.control_part) |cp| partToOpaqueConst(cp) else null,
+        .payload_part = if (info.payload_part) |pp| partToOpaqueConst(pp) else null,
+    };
+    return .ok;
+}
+
+export fn panto_smime_signed_bytes_to_writer(
+    mp_signed: ?*const PantoPart,
+    mode: PantoSignedBytesMode,
+    writer: PantoWriter,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = mp_signed orelse {
+        return setError(err, .err_invalid_arg, "mp_signed is null");
+    };
+    const zig_mode = mode.toZig() orelse {
+        return setError(err, .err_invalid_arg, "invalid signed bytes mode");
+    };
+    var w = writerlib.Writer.init(writer) catch |e| return mapWriterInitError(err, e);
+
+    smimelib.writeSignedBytes(partFromOpaqueConst(p_raw), zig_mode, &w.interface) catch |e| {
+        return mapSmimeError(err, e, w.last_status);
+    };
+    return .ok;
+}
+
+export fn panto_smime_signed_bytes_to_bytes(
+    mp_signed: ?*const PantoPart,
+    mode: PantoSignedBytesMode,
+    allocator: ?*const PantoAllocator,
+    out_bytes: ?*PantoBytes,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_bytes orelse {
+        return setError(err, .err_invalid_arg, "out_bytes is null");
+    };
+    out.* = .{ .ptr = null, .len = 0 };
+
+    const p_raw = mp_signed orelse {
+        return setError(err, .err_invalid_arg, "mp_signed is null");
+    };
+    const zig_mode = mode.toZig() orelse {
+        return setError(err, .err_invalid_arg, "invalid signed bytes mode");
+    };
+
+    return collectSmimeToBytes(allocator, out, err, partFromOpaqueConst(p_raw), zig_mode);
+}
+
+export fn panto_smime_prepare_for_signing(
+    part: ?*PantoPart,
+    opts: ?*const PantoSigningPrepOptions,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    const prep_opts: smimelib.SigningPrepOptions = if (opts) |o| blk: {
+        if (o.struct_size != @sizeOf(PantoSigningPrepOptions)) {
+            return setError(err, .err_abi_mismatch, "invalid signing prep options struct_size");
+        }
+        break :blk .{
+            .require_7bit = o.require_7bit,
+            .protect_mta_mangling = o.protect_mta_mangling,
+        };
+    } else .{};
+
+    smimelib.prepareForSigning(partFromOpaque(p_raw), prep_opts) catch |e| {
+        return mapSmimeError(err, e, .err_io);
+    };
+    return .ok;
+}
+
+export fn panto_smime_serialize_for_signing_to_writer(
+    part: ?*const PantoPart,
+    writer: PantoWriter,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+    var w = writerlib.Writer.init(writer) catch |e| return mapWriterInitError(err, e);
+
+    smimelib.serializeForSigning(partFromOpaqueConst(p_raw), &w.interface) catch |e| {
+        return mapSmimeError(err, e, w.last_status);
+    };
+    return .ok;
+}
+
+export fn panto_smime_serialize_for_signing_to_bytes(
+    part: ?*const PantoPart,
+    allocator: ?*const PantoAllocator,
+    out_bytes: ?*PantoBytes,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_bytes orelse {
+        return setError(err, .err_invalid_arg, "out_bytes is null");
+    };
+    out.* = .{ .ptr = null, .len = 0 };
+
+    const p_raw = part orelse {
+        return setError(err, .err_invalid_arg, "part is null");
+    };
+
+    return collectSmimeToBytes(allocator, out, err, partFromOpaqueConst(p_raw), null);
+}
+
+export fn panto_smime_wrap_multipart_signed(
+    doc: ?*PantoDoc,
+    signed_part: ?*PantoPart,
+    signature_der: PantoSlice,
+    opts: ?*const PantoWrapSignedOptions,
+    out_part: ?*?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_part orelse {
+        return setError(err, .err_invalid_arg, "out_part is null");
+    };
+    out.* = null;
+
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+    const s_raw = signed_part orelse {
+        return setError(err, .err_invalid_arg, "signed_part is null");
+    };
+    const sig_bytes = signature_der.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "signature_der.ptr is null with non-zero len");
+    };
+    const o = opts orelse {
+        return setError(err, .err_invalid_arg, "opts is null");
+    };
+    if (o.struct_size != @sizeOf(PantoWrapSignedOptions)) {
+        return setError(err, .err_abi_mismatch, "invalid wrap signed options struct_size");
+    }
+
+    const micalg = o.micalg.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "opts.micalg.ptr is null with non-zero len");
+    };
+    const protocol = o.protocol.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "opts.protocol.ptr is null with non-zero len");
+    };
+    const sig_filename = o.sig_filename.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "opts.sig_filename.ptr is null with non-zero len");
+    };
+    const boundary = o.boundary.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "opts.boundary.ptr is null with non-zero len");
+    };
+
+    const wrapped = smimelib.wrapMultipartSigned(
+        docFromOpaque(d_raw),
+        partFromOpaque(s_raw),
+        sig_bytes,
+        .{
+            .micalg = micalg,
+            .protocol = protocol,
+            .sig_filename = sig_filename,
+            .boundary = boundary,
+        },
+    ) catch |e| return mapSmimeError(err, e, .err_io);
+
+    out.* = partToOpaque(wrapped);
+    return .ok;
+}
+
+export fn panto_smime_wrap_pkcs7_mime(
+    doc: ?*PantoDoc,
+    cms_der: PantoSlice,
+    opts: ?*const PantoWrapPkcs7Options,
+    out_part: ?*?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_part orelse {
+        return setError(err, .err_invalid_arg, "out_part is null");
+    };
+    out.* = null;
+
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+    const cms_bytes = cms_der.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "cms_der.ptr is null with non-zero len");
+    };
+    const zig_opts: smimelib.WrapPkcs7Options = if (opts) |o| blk: {
+        if (o.struct_size != @sizeOf(PantoWrapPkcs7Options)) {
+            return setError(err, .err_abi_mismatch, "invalid wrap pkcs7 options struct_size");
+        }
+        const st = o.smime_type.toZig() orelse {
+            return setError(err, .err_invalid_arg, "invalid smime_type");
+        };
+        const fname = o.filename.toSlice() orelse {
+            return setError(err, .err_invalid_arg, "opts.filename.ptr is null with non-zero len");
+        };
+        break :blk .{ .smime_type = st, .filename = fname };
+    } else .{ .smime_type = .none, .filename = "" };
+
+    const wrapped = smimelib.wrapPkcs7Mime(docFromOpaque(d_raw), cms_bytes, zig_opts) catch |e| {
+        return mapSmimeError(err, e, .err_io);
+    };
+    out.* = partToOpaque(wrapped);
+    return .ok;
+}
+
+export fn panto_smime_wrap_multipart_encrypted(
+    doc: ?*PantoDoc,
+    control_part: ?*PantoPart,
+    ciphertext: PantoSlice,
+    opts: ?*const PantoWrapEncryptedOptions,
+    out_part: ?*?*PantoPart,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_part orelse {
+        return setError(err, .err_invalid_arg, "out_part is null");
+    };
+    out.* = null;
+
+    const d_raw = doc orelse {
+        return setError(err, .err_invalid_arg, "doc is null");
+    };
+    const c_raw = control_part orelse {
+        return setError(err, .err_invalid_arg, "control_part is null");
+    };
+    const ct_bytes = ciphertext.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "ciphertext.ptr is null with non-zero len");
+    };
+    const o = opts orelse {
+        return setError(err, .err_invalid_arg, "opts is null");
+    };
+    if (o.struct_size != @sizeOf(PantoWrapEncryptedOptions)) {
+        return setError(err, .err_abi_mismatch, "invalid wrap encrypted options struct_size");
+    }
+
+    const protocol = o.protocol.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "opts.protocol.ptr is null with non-zero len");
+    };
+    const boundary = o.boundary.toSlice() orelse {
+        return setError(err, .err_invalid_arg, "opts.boundary.ptr is null with non-zero len");
+    };
+
+    const wrapped = smimelib.wrapMultipartEncrypted(
+        docFromOpaque(d_raw),
+        partFromOpaque(c_raw),
+        ct_bytes,
+        .{
+            .protocol = protocol,
+            .boundary = boundary,
+        },
+    ) catch |e| return mapSmimeError(err, e, .err_io);
+
+    out.* = partToOpaque(wrapped);
+    return .ok;
+}
+
+// ========================================================================= //
+//  RFC 9788 Header Protection                                               //
+// ========================================================================= //
+
+export fn panto_hp_inspect_payload(
+    payload_root: ?*const PantoPart,
+    is_encrypted: bool,
+    is_sig_valid: bool,
+    out_info: ?*PantoHpInfo,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const out = out_info orelse {
+        return setError(err, .err_invalid_arg, "out_info is null");
+    };
+    if (out.struct_size != @sizeOf(PantoHpInfo)) {
+        return setError(err, .err_abi_mismatch, "invalid hp info struct_size");
+    }
+    panto_hp_info_init(out);
+
+    const p_raw = payload_root orelse {
+        return setError(err, .err_invalid_arg, "payload_root is null");
+    };
+    const p = partFromOpaqueConst(p_raw);
+    if (p.destroyed) {
+        return setError(err, .err_invalid_state, "payload_root is destroyed");
+    }
+
+    const info = hplib.inspectPayload(p, .{
+        .is_encrypted = is_encrypted,
+        .is_sig_valid = is_sig_valid,
+    });
+    out.* = .{
+        .struct_size = @sizeOf(PantoHpInfo),
+        .mode = PantoHpMode.fromZig(info.mode),
+        .protected_headers_part = if (info.protected_headers_part) |php| partToOpaqueConst(php) else null,
+        .body_part = if (info.body_part) |bp| partToOpaqueConst(bp) else null,
+        .has_hp_outer = info.has_hp_outer,
+    };
+    return .ok;
+}
+
+export fn panto_hp_header_protection_state(
+    payload_root: ?*const PantoPart,
+    outer_part: ?*const PantoPart,
+    header_name: PantoSlice,
+    header_value: PantoSlice,
+    is_encrypted: bool,
+    is_sig_valid: bool,
+) PantoHpState {
+    const p = livePartConst(payload_root) orelse return .unprotected;
+    const outer = livePartConst(outer_part);
+    const name_s = header_name.toSlice() orelse return .unprotected;
+    const val_s = header_value.toSlice() orelse return .unprotected;
+
+    return PantoHpState.fromZig(hplib.headerProtectionState(
+        p,
+        outer,
+        name_s,
+        val_s,
+        .{
+            .is_encrypted = is_encrypted,
+            .is_sig_valid = is_sig_valid,
+        },
+    ));
+}
+
+export fn panto_hp_parse_outer_header(
+    raw_value: PantoSlice,
+    out_header: ?*PantoHpHeader,
+) PantoStatus {
+    const out = out_header orelse return .err_invalid_arg;
+    if (out.struct_size != @sizeOf(PantoHpHeader)) {
+        return .err_abi_mismatch;
+    }
+    out.name = PantoSlice.empty;
+    out.value = PantoSlice.empty;
+
+    const raw_s = raw_value.toSlice() orelse return .err_invalid_arg;
+    const parsed = hplib.parseHpOuter(raw_s) orelse return .err_syntax;
+    out.name = PantoSlice.fromSlice(parsed.name);
+    out.value = PantoSlice.fromSlice(parsed.value);
+    return .ok;
+}
+
+export fn panto_hp_part_has_legacy_display(
+    part: ?*const PantoPart,
+    is_encrypted: bool,
+) bool {
+    const p = livePartConst(part) orelse return false;
+    return hplib.hasLegacyDisplay(p, is_encrypted);
+}
+
+export fn panto_hp_strip_plain_legacy_display(decoded_text: PantoSlice) PantoSlice {
+    const s = decoded_text.toSlice() orelse return PantoSlice.empty;
+    return PantoSlice.fromSlice(hplib.stripPlainLegacyDisplay(s));
+}
+
+fn convertHpHeaders(
+    allocator: std.mem.Allocator,
+    ptr: ?[*]const PantoHpHeader,
+    count: usize,
+) error{ AbiMismatch, InvalidArgument, OutOfMemory }![]hplib.HeaderPair {
+    if (count == 0) {
+        return &.{};
+    }
+    const raw = ptr orelse return error.InvalidArgument;
+    const byte_len = std.math.mul(usize, count, @sizeOf(PantoHpHeader)) catch return error.InvalidArgument;
+    _ = std.math.add(usize, @intFromPtr(raw), byte_len) catch return error.InvalidArgument;
+
+    const items = raw[0..count];
+    for (items) |item| {
+        if (item.struct_size != @sizeOf(PantoHpHeader)) {
+            return error.AbiMismatch;
+        }
+        _ = item.name.toSlice() orelse return error.InvalidArgument;
+        _ = item.value.toSlice() orelse return error.InvalidArgument;
+    }
+
+    const out = try allocator.alloc(hplib.HeaderPair, count);
+    for (items, 0..) |item, i| {
+        out[i] = .{
+            .name = item.name.toSlice().?,
+            .value = item.value.toSlice().?,
+        };
+    }
+    return out;
+}
+
+export fn panto_hp_compose_payload(
+    payload_root: ?*PantoPart,
+    opts: ?*const PantoHpComposeOptions,
+    err: ?*PantoError,
+) PantoStatus {
+    if (!prepareError(err)) {
+        return .err_abi_mismatch;
+    }
+    const p_raw = payload_root orelse {
+        return setError(err, .err_invalid_arg, "payload_root is null");
+    };
+    const o = opts orelse {
+        return setError(err, .err_invalid_arg, "opts is null");
+    };
+    if (o.struct_size != @sizeOf(PantoHpComposeOptions)) {
+        return setError(err, .err_abi_mismatch, "invalid hp compose options struct_size");
+    }
+
+    const p = partFromOpaque(p_raw);
+    if (p.destroyed) {
+        return setError(err, .err_invalid_state, "payload_root is destroyed");
+    }
+
+    const alloc = p.doc.backing;
+    const orig = convertHpHeaders(alloc, o.orig_headers, o.orig_header_count) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid hp header struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid orig_headers array or slice"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+    };
+    defer if (orig.len > 0) alloc.free(orig);
+
+    const outer = convertHpHeaders(alloc, o.outer_headers, o.outer_header_count) catch |e| return switch (e) {
+        error.AbiMismatch => setError(err, .err_abi_mismatch, "invalid hp header struct_size"),
+        error.InvalidArgument => setError(err, .err_invalid_arg, "invalid outer_headers array or slice"),
+        error.OutOfMemory => setError(err, .err_oom, "out of memory"),
+    };
+    defer if (outer.len > 0) alloc.free(outer);
+
+    hplib.composePayload(p, .{
+        .is_encrypted = o.is_encrypted,
+        .orig_headers = orig,
+        .outer_headers = outer,
+        .add_plain_legacy_display = o.add_plain_legacy_display,
+    }) catch |e| return mapHpError(err, e);
+
+    return .ok;
+}
+
 test "PantoStatus layout and values" {
     try std.testing.expectEqual(@sizeOf(u32), @sizeOf(PantoStatus));
     try std.testing.expectEqual(@alignOf(u32), @alignOf(PantoStatus));
@@ -2262,6 +2914,251 @@ test "VULN-07: destroyed part handles are rejected by read getters and parse dia
     try std.testing.expectEqual(@as(usize, 0), panto_part_boundary(child).len);
     try std.testing.expectEqual(@as(usize, 0), panto_part_preamble(child).len);
     try std.testing.expectEqual(@as(usize, 0), panto_part_epilogue(child).len);
+}
+
+test "C ABI S/MIME and HP init helpers, boundary validation, and custom allocator" {
+    // 1. All 7 *_init helpers are null-safe and populate expected defaults.
+    panto_smime_info_init(null);
+    panto_signing_prep_options_init(null);
+    panto_wrap_signed_options_init(null);
+    panto_wrap_pkcs7_options_init(null);
+    panto_wrap_encrypted_options_init(null);
+    panto_hp_info_init(null);
+    panto_hp_compose_options_init(null);
+
+    var sinfo: PantoSmimeInfo = undefined;
+    panto_smime_info_init(&sinfo);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoSmimeInfo)), sinfo.struct_size);
+    try std.testing.expectEqual(PantoSmimeKind.none, sinfo.kind);
+    try std.testing.expectEqual(PantoSmimeType.none, sinfo.smime_type);
+    try std.testing.expect(sinfo.signed_part == null);
+
+    var prep_opts: PantoSigningPrepOptions = undefined;
+    panto_signing_prep_options_init(&prep_opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoSigningPrepOptions)), prep_opts.struct_size);
+    try std.testing.expect(prep_opts.require_7bit);
+    try std.testing.expect(prep_opts.protect_mta_mangling);
+
+    var ws_opts: PantoWrapSignedOptions = undefined;
+    panto_wrap_signed_options_init(&ws_opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoWrapSignedOptions)), ws_opts.struct_size);
+    try std.testing.expectEqualStrings("application/pkcs7-signature", ws_opts.protocol.toSlice().?);
+    try std.testing.expectEqualStrings("smime.p7s", ws_opts.sig_filename.toSlice().?);
+
+    var wp_opts: PantoWrapPkcs7Options = undefined;
+    panto_wrap_pkcs7_options_init(&wp_opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoWrapPkcs7Options)), wp_opts.struct_size);
+    try std.testing.expectEqual(PantoSmimeType.none, wp_opts.smime_type);
+
+    var we_opts: PantoWrapEncryptedOptions = undefined;
+    panto_wrap_encrypted_options_init(&we_opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoWrapEncryptedOptions)), we_opts.struct_size);
+
+    var hinfo: PantoHpInfo = undefined;
+    panto_hp_info_init(&hinfo);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoHpInfo)), hinfo.struct_size);
+    try std.testing.expectEqual(PantoHpMode.none, hinfo.mode);
+    try std.testing.expect(hinfo.protected_headers_part == null);
+
+    var hc_opts: PantoHpComposeOptions = undefined;
+    panto_hp_compose_options_init(&hc_opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(PantoHpComposeOptions)), hc_opts.struct_size);
+    try std.testing.expect(!hc_opts.is_encrypted);
+    try std.testing.expect(!hc_opts.add_plain_legacy_display);
+
+    // 2. Setup a document and parts for boundary tests.
+    var err: PantoError = undefined;
+    panto_error_init(&err);
+
+    var doc: ?*PantoDoc = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_new(null, .leaf, &doc, &err));
+    defer panto_doc_destroy(doc);
+    const root = panto_doc_root(doc).?;
+
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_set(root, PantoSlice.fromSlice("Content-Type"), PantoSlice.fromSlice("text/plain"), &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_set_body_decoded(root, PantoSlice.fromSlice("hello\n"), .cte_8bit, &err));
+
+    // Invalid err.struct_size -> err_abi_mismatch across S/MIME and HP entrypoints.
+    var bad_err: PantoError = undefined;
+    bad_err.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_inspect_part(root, &sinfo, &bad_err));
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_prepare_for_signing(root, null, &bad_err));
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_hp_inspect_payload(root, false, false, &hinfo, &bad_err));
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_hp_compose_payload(root, &hc_opts, &bad_err));
+
+    // NULL pointer guards -> err_invalid_arg, zeroing out_* first.
+    var out_bytes: PantoBytes = .{ .ptr = @ptrFromInt(0x1234), .len = 99 };
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_signed_bytes_to_bytes(null, .wire, null, &out_bytes, &err));
+    try std.testing.expect(out_bytes.ptr == null and out_bytes.len == 0);
+    out_bytes = .{ .ptr = @ptrFromInt(0x1234), .len = 99 };
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_serialize_for_signing_to_bytes(null, null, &out_bytes, &err));
+    try std.testing.expect(out_bytes.ptr == null and out_bytes.len == 0);
+
+    var out_part: ?*PantoPart = root;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_wrap_multipart_signed(null, root, PantoSlice.empty, &ws_opts, &out_part, &err));
+    try std.testing.expect(out_part == null);
+    out_part = root;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_wrap_pkcs7_mime(null, PantoSlice.empty, &wp_opts, &out_part, &err));
+    try std.testing.expect(out_part == null);
+    out_part = root;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_wrap_multipart_encrypted(null, root, PantoSlice.empty, &we_opts, &out_part, &err));
+    try std.testing.expect(out_part == null);
+
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_inspect_part(null, &sinfo, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_inspect_part(root, null, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_inspect_payload(null, false, false, &hinfo, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_inspect_payload(root, false, false, null, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_compose_payload(null, &hc_opts, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_compose_payload(root, null, &err));
+
+    // Invalid struct_size -> err_abi_mismatch.
+    sinfo.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_inspect_part(root, &sinfo, &err));
+    panto_smime_info_init(&sinfo);
+
+    hinfo.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_hp_inspect_payload(root, false, false, &hinfo, &err));
+    panto_hp_info_init(&hinfo);
+
+    var bad_prep = prep_opts;
+    bad_prep.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_prepare_for_signing(root, &bad_prep, &err));
+
+    var bad_ws = ws_opts;
+    bad_ws.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_wrap_multipart_signed(doc, root, PantoSlice.empty, &bad_ws, &out_part, &err));
+
+    var bad_wp = wp_opts;
+    bad_wp.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_wrap_pkcs7_mime(doc, PantoSlice.empty, &bad_wp, &out_part, &err));
+
+    var bad_we = we_opts;
+    bad_we.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_smime_wrap_multipart_encrypted(doc, root, PantoSlice.empty, &bad_we, &out_part, &err));
+
+    var bad_hc = hc_opts;
+    bad_hc.struct_size = 0;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_hp_compose_payload(root, &bad_hc, &err));
+
+    var hp_hdr: PantoHpHeader = .{ .struct_size = 0, .name = PantoSlice.empty, .value = PantoSlice.empty };
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_hp_parse_outer_header(PantoSlice.fromSlice("Subject: hi"), &hp_hdr));
+    hp_hdr.struct_size = @sizeOf(PantoHpHeader);
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_parse_outer_header(.{ .ptr = null, .len = 3 }, &hp_hdr));
+    try std.testing.expectEqual(PantoStatus.err_syntax, panto_hp_parse_outer_header(PantoSlice.fromSlice("NoColon"), &hp_hdr));
+
+    // NULL slice pointers with non-zero len -> err_invalid_arg.
+    const bad_slice: PantoSlice = .{ .ptr = null, .len = 5 };
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_wrap_pkcs7_mime(doc, bad_slice, null, &out_part, &err));
+    ws_opts.micalg = bad_slice;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_wrap_multipart_signed(doc, root, PantoSlice.empty, &ws_opts, &out_part, &err));
+    panto_wrap_signed_options_init(&ws_opts);
+    we_opts.protocol = bad_slice;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_smime_wrap_multipart_encrypted(doc, root, PantoSlice.empty, &we_opts, &out_part, &err));
+
+    // panto_hp_compose_payload element struct_size & null array checks.
+    var bad_hdr_arr = [_]PantoHpHeader{
+        .{ .struct_size = 0, .name = PantoSlice.fromSlice("Subject"), .value = PantoSlice.fromSlice("Hi") },
+    };
+    hc_opts.orig_headers = &bad_hdr_arr;
+    hc_opts.orig_header_count = 1;
+    try std.testing.expectEqual(PantoStatus.err_abi_mismatch, panto_hp_compose_payload(root, &hc_opts, &err));
+
+    hc_opts.orig_headers = null;
+    hc_opts.orig_header_count = 1;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_compose_payload(root, &hc_opts, &err));
+
+    bad_hdr_arr[0].struct_size = @sizeOf(PantoHpHeader);
+    bad_hdr_arr[0].value = bad_slice;
+    hc_opts.orig_headers = &bad_hdr_arr;
+    try std.testing.expectEqual(PantoStatus.err_invalid_arg, panto_hp_compose_payload(root, &hc_opts, &err));
+
+    // NotSignedPart maps cleanly to err_invalid_state.
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_smime_signed_bytes_to_bytes(root, .wire, null, &out_bytes, &err));
+
+    // Destroyed part -> err_invalid_state and safe defaults on non-error getters.
+    var doomed: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &doomed, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_destroy(doomed, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_smime_inspect_part(doomed, &sinfo, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_smime_prepare_for_signing(doomed, null, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_smime_serialize_for_signing_to_bytes(doomed, null, &out_bytes, &err));
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_hp_inspect_payload(doomed, false, false, &hinfo, &err));
+    panto_hp_compose_options_init(&hc_opts);
+    try std.testing.expectEqual(PantoStatus.err_invalid_state, panto_hp_compose_payload(doomed, &hc_opts, &err));
+    try std.testing.expect(!panto_hp_part_has_legacy_display(doomed, true));
+    try std.testing.expectEqual(PantoHpState.unprotected, panto_hp_header_protection_state(doomed, null, PantoSlice.fromSlice("Subject"), PantoSlice.fromSlice("X"), true, true));
+
+    // Custom PantoAllocator balances allocs == frees on *_to_bytes.
+    const CustomAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+        const Meta = struct { total: usize };
+
+        fn allocCb(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const total = @sizeOf(Meta) + size;
+            const mem = self.backing.alignedAlloc(u8, .fromByteUnits(@alignOf(Meta)), total) catch return null;
+            const meta: *Meta = @ptrCast(@alignCast(mem.ptr));
+            meta.total = total;
+            self.allocs += 1;
+            return @ptrCast(mem.ptr + @sizeOf(Meta));
+        }
+
+        fn freeCb(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const p: [*]u8 = @ptrCast(ptr orelse return);
+            const base: [*]align(@alignOf(Meta)) u8 = @alignCast(p - @sizeOf(Meta));
+            const meta: *const Meta = @ptrCast(base);
+            self.backing.free(base[0..meta.total]);
+            self.frees += 1;
+        }
+    };
+
+    var mock: CustomAlloc = .{ .backing = std.testing.allocator };
+    const custom: PantoAllocator = .{
+        .struct_size = @sizeOf(PantoAllocator),
+        .ctx = &mock,
+        .alloc = &CustomAlloc.allocCb,
+        .realloc = null,
+        .free = &CustomAlloc.freeCb,
+    };
+
+    // Prepare leaf and detach via doc_set_root -> serialize_for_signing_to_bytes -> wrap_multipart_signed -> signed_bytes_to_bytes.
+    try std.testing.expectEqual(PantoStatus.ok, panto_smime_prepare_for_signing(root, null, &err));
+
+    var mp_placeholder: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &mp_placeholder, &err));
+    var detached_leaf: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_set_root(doc, mp_placeholder, &detached_leaf, &err));
+
+    var signed_input: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_smime_serialize_for_signing_to_bytes(detached_leaf, &custom, &signed_input, &err));
+    try std.testing.expect(signed_input.len > 0);
+    panto_bytes_free(&custom, signed_input);
+    try std.testing.expectEqual(mock.allocs, mock.frees);
+
+    ws_opts.micalg = PantoSlice.fromSlice("sha-256");
+    var mp_signed: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_smime_wrap_multipart_signed(doc, detached_leaf, PantoSlice.fromSlice("FAKE-CMS-DER"), &ws_opts, &mp_signed, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_doc_set_root(doc, mp_signed, null, &err));
+
+    var extracted: PantoBytes = .{ .ptr = null, .len = 0 };
+    try std.testing.expectEqual(PantoStatus.ok, panto_smime_signed_bytes_to_bytes(mp_signed, .canonical_crlf, &custom, &extracted, &err));
+    try std.testing.expect(extracted.len > 0);
+    panto_bytes_free(&custom, extracted);
+    try std.testing.expectEqual(mock.allocs, mock.frees);
+
+    // Also cover wrap_multipart_encrypted at the ABI level.
+    var ctrl: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_new(doc, .leaf, &ctrl, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_header_set(ctrl, PantoSlice.fromSlice("Content-Type"), PantoSlice.fromSlice("application/x-pkcs7-mime"), &err));
+    we_opts.protocol = PantoSlice.fromSlice("application/x-pkcs7-mime");
+    var mp_enc: ?*PantoPart = null;
+    try std.testing.expectEqual(PantoStatus.ok, panto_smime_wrap_multipart_encrypted(doc, ctrl, PantoSlice.fromSlice("CIPHER"), &we_opts, &mp_enc, &err));
+    try std.testing.expectEqual(PantoStatus.ok, panto_smime_inspect_part(mp_enc, &sinfo, &err));
+    try std.testing.expectEqual(PantoSmimeKind.multipart_encrypted, sinfo.kind);
+    try std.testing.expectEqual(PantoStatus.ok, panto_part_destroy(mp_enc, &err));
 }
 
 test {

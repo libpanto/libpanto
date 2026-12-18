@@ -147,6 +147,16 @@ pub const PantoDiagCode = enum(u32) {
     truncated_part = 12,
     invalid_base64 = 13,
     invalid_quoted_printable = 14,
+    invalid_part_count = 15,
+    missing_security_param = 16,
+    invalid_security_param = 17,
+    security_protocol_mismatch = 18,
+    unsafe_signed_cte = 19,
+    legacy_smime_media_type = 20,
+    invalid_smime_type = 21,
+    unknown_micalg = 22,
+    invalid_hp_param = 23,
+    malformed_hp_outer = 24,
     _,
 
     pub fn fromZig(code: types.DiagCode) PantoDiagCode {
@@ -166,6 +176,157 @@ pub const PantoDiagCode = enum(u32) {
             .truncated_part => .truncated_part,
             .invalid_base64 => .invalid_base64,
             .invalid_quoted_printable => .invalid_quoted_printable,
+            .invalid_part_count => .invalid_part_count,
+            .missing_security_param => .missing_security_param,
+            .invalid_security_param => .invalid_security_param,
+            .security_protocol_mismatch => .security_protocol_mismatch,
+            .unsafe_signed_cte => .unsafe_signed_cte,
+            .legacy_smime_media_type => .legacy_smime_media_type,
+            .invalid_smime_type => .invalid_smime_type,
+            .unknown_micalg => .unknown_micalg,
+            .invalid_hp_param => .invalid_hp_param,
+            .malformed_hp_outer => .malformed_hp_outer,
+        };
+    }
+};
+
+pub const PantoSmimeKind = enum(u32) {
+    none = 0,
+    multipart_signed = 1,
+    multipart_encrypted = 2,
+    pkcs7_mime = 3,
+    pkcs7_signature = 4,
+    _,
+
+    pub fn toZig(self: PantoSmimeKind) ?types.SmimeKind {
+        return switch (self) {
+            .none => .none,
+            .multipart_signed => .multipart_signed,
+            .multipart_encrypted => .multipart_encrypted,
+            .pkcs7_mime => .pkcs7_mime,
+            .pkcs7_signature => .pkcs7_signature,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(kind: types.SmimeKind) PantoSmimeKind {
+        return switch (kind) {
+            .none => .none,
+            .multipart_signed => .multipart_signed,
+            .multipart_encrypted => .multipart_encrypted,
+            .pkcs7_mime => .pkcs7_mime,
+            .pkcs7_signature => .pkcs7_signature,
+        };
+    }
+};
+
+pub const PantoSmimeType = enum(u32) {
+    none = 0,
+    enveloped_data = 1,
+    signed_data = 2,
+    certs_only = 3,
+    compressed_data = 4,
+    auth_enveloped_data = 5,
+    unknown = 6,
+    _,
+
+    pub fn toZig(self: PantoSmimeType) ?types.SmimeType {
+        return switch (self) {
+            .none => .none,
+            .enveloped_data => .enveloped_data,
+            .signed_data => .signed_data,
+            .certs_only => .certs_only,
+            .compressed_data => .compressed_data,
+            .auth_enveloped_data => .auth_enveloped_data,
+            .unknown => .unknown,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(st: types.SmimeType) PantoSmimeType {
+        return switch (st) {
+            .none => .none,
+            .enveloped_data => .enveloped_data,
+            .signed_data => .signed_data,
+            .certs_only => .certs_only,
+            .compressed_data => .compressed_data,
+            .auth_enveloped_data => .auth_enveloped_data,
+            .unknown => .unknown,
+        };
+    }
+};
+
+pub const PantoSignedBytesMode = enum(u32) {
+    wire = 0,
+    canonical_crlf = 1,
+    _,
+
+    pub fn toZig(self: PantoSignedBytesMode) ?types.SignedBytesMode {
+        return switch (self) {
+            .wire => .wire,
+            .canonical_crlf => .canonical_crlf,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(mode: types.SignedBytesMode) PantoSignedBytesMode {
+        return switch (mode) {
+            .wire => .wire,
+            .canonical_crlf => .canonical_crlf,
+        };
+    }
+};
+
+pub const PantoHpMode = enum(u32) {
+    none = 0,
+    clear = 1,
+    cipher = 2,
+    legacy_rfc8551 = 3,
+    _,
+
+    pub fn toZig(self: PantoHpMode) ?types.HpMode {
+        return switch (self) {
+            .none => .none,
+            .clear => .clear,
+            .cipher => .cipher,
+            .legacy_rfc8551 => .legacy_rfc8551,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(mode: types.HpMode) PantoHpMode {
+        return switch (mode) {
+            .none => .none,
+            .clear => .clear,
+            .cipher => .cipher,
+            .legacy_rfc8551 => .legacy_rfc8551,
+        };
+    }
+};
+
+pub const PantoHpState = enum(u32) {
+    unprotected = 0,
+    signed_only = 1,
+    encrypted_only = 2,
+    signed_and_encrypted = 3,
+    _,
+
+    pub fn toZig(self: PantoHpState) ?types.HpState {
+        return switch (self) {
+            .unprotected => .unprotected,
+            .signed_only => .signed_only,
+            .encrypted_only => .encrypted_only,
+            .signed_and_encrypted => .signed_and_encrypted,
+            _ => null,
+        };
+    }
+
+    pub fn fromZig(state: types.HpState) PantoHpState {
+        return switch (state) {
+            .unprotected => .unprotected,
+            .signed_only => .signed_only,
+            .encrypted_only => .encrypted_only,
+            .signed_and_encrypted => .signed_and_encrypted,
         };
     }
 };
@@ -303,4 +464,69 @@ pub const PantoWriter = extern struct {
     struct_size: u32,
     ctx: ?*anyopaque,
     write: ?*const fn (ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus,
+};
+
+pub const PantoSmimeInfo = extern struct {
+    struct_size: u32,
+    kind: PantoSmimeKind,
+    smime_type: PantoSmimeType,
+    smime_type_raw: PantoSlice,
+    protocol: PantoSlice,
+    micalg_raw: PantoSlice,
+    filename: PantoSlice,
+    is_legacy_media_type: bool,
+    detected_by_filename: bool,
+    signed_part: ?*const PantoPart,
+    control_part: ?*const PantoPart,
+    payload_part: ?*const PantoPart,
+};
+
+pub const PantoSigningPrepOptions = extern struct {
+    struct_size: u32,
+    require_7bit: bool,
+    protect_mta_mangling: bool,
+};
+
+pub const PantoWrapSignedOptions = extern struct {
+    struct_size: u32,
+    micalg: PantoSlice,
+    protocol: PantoSlice,
+    sig_filename: PantoSlice,
+    boundary: PantoSlice,
+};
+
+pub const PantoWrapPkcs7Options = extern struct {
+    struct_size: u32,
+    smime_type: PantoSmimeType,
+    filename: PantoSlice,
+};
+
+pub const PantoWrapEncryptedOptions = extern struct {
+    struct_size: u32,
+    protocol: PantoSlice,
+    boundary: PantoSlice,
+};
+
+pub const PantoHpInfo = extern struct {
+    struct_size: u32,
+    mode: PantoHpMode,
+    protected_headers_part: ?*const PantoPart,
+    body_part: ?*const PantoPart,
+    has_hp_outer: bool,
+};
+
+pub const PantoHpHeader = extern struct {
+    struct_size: u32,
+    name: PantoSlice,
+    value: PantoSlice,
+};
+
+pub const PantoHpComposeOptions = extern struct {
+    struct_size: u32,
+    is_encrypted: bool,
+    orig_headers: ?[*]const PantoHpHeader,
+    orig_header_count: usize,
+    outer_headers: ?[*]const PantoHpHeader,
+    outer_header_count: usize,
+    add_plain_legacy_display: bool,
 };

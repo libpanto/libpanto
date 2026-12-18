@@ -225,12 +225,12 @@ pub const Serializer = struct {
                             continue;
                         }
                         headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
-                        headerslib.Header.validateValue(h.raw_value[0..match.range.start]) catch return Error.InvalidSyntax;
-                        headerslib.Header.validateValue(h.raw_value[match.range.end..]) catch return Error.InvalidSyntax;
+                        validateHeaderValueForWrite(h.raw_value[0..match.range.start], opts.line_ending) catch return Error.InvalidSyntax;
+                        validateHeaderValueForWrite(h.raw_value[match.range.end..], opts.line_ending) catch return Error.InvalidSyntax;
                     } else {
                         headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
                         const trimmed = std.mem.trimEnd(u8, h.raw_value, " \t\r\n");
-                        headerslib.Header.validateValue(trimmed) catch return Error.InvalidSyntax;
+                        validateHeaderValueForWrite(trimmed, opts.line_ending) catch return Error.InvalidSyntax;
                     }
                 }
                 continue;
@@ -241,7 +241,7 @@ pub const Serializer = struct {
             }
 
             headerslib.Header.validateName(h.name) catch return Error.InvalidSyntax;
-            headerslib.Header.validateValue(h.raw_value) catch return Error.InvalidSyntax;
+            validateHeaderValueForWrite(h.raw_value, opts.line_ending) catch return Error.InvalidSyntax;
         }
     }
 
@@ -277,15 +277,20 @@ pub const Serializer = struct {
         // Write body
         switch (part.kind) {
             .leaf => {
-                if (!opts.canonicalize and !part.body_dirty and part.body_span.valid) {
-                    return try w.writeAll(part.doc.source[part.body_span.offset..][0..part.body_span.len]);
-                }
-
-                return switch (part.body) {
-                    .empty => {},
-                    .raw => |bytes| try w.writeAll(bytes),
-                    .decoded => |bytes| try ctelib.encodeWithEol(part.cte(), bytes, opts.eol(), w),
+                const raw_bytes: ?[]const u8 = if (!opts.canonicalize and !part.body_dirty and part.body_span.valid)
+                    part.doc.source[part.body_span.offset..][0..part.body_span.len]
+                else switch (part.body) {
+                    .empty => null,
+                    .raw => |bytes| bytes,
+                    .decoded => |bytes| return try ctelib.encodeWithEol(part.cte(), bytes, opts.eol(), w),
                 };
+                if (raw_bytes) |bytes| {
+                    if (opts.line_ending != .preserve and shouldNormalizeRawBodyEol(part)) {
+                        try writeNormalizedEol(bytes, opts.eol(), w);
+                    } else {
+                        try w.writeAll(bytes);
+                    }
+                }
             },
             .message => {
                 if (part.children.items.len == 0) {
@@ -356,7 +361,11 @@ pub const Serializer = struct {
             } else {
                 try w.writeAll(h.name);
                 try w.writeAll(": ");
-                try w.writeAll(h.raw_value);
+                if (opts.line_ending == .preserve) {
+                    try w.writeAll(h.raw_value);
+                } else {
+                    try writeNormalizedEol(h.raw_value, opts.eol(), w);
+                }
                 try w.writeAll(opts.eol());
             }
         }
@@ -495,11 +504,19 @@ pub const Serializer = struct {
             }
             try w.writeAll(h.name);
             try w.writeAll(": ");
-            try w.writeAll(h.raw_value[0..match.range.start]);
+            if (opts.line_ending == .preserve) {
+                try w.writeAll(h.raw_value[0..match.range.start]);
+            } else {
+                try writeNormalizedEol(h.raw_value[0..match.range.start], opts.eol(), w);
+            }
             try w.writeAll("boundary=\"");
             try w.writeAll(boundary);
             try w.writeAll("\"");
-            try w.writeAll(h.raw_value[match.range.end..]);
+            if (opts.line_ending == .preserve) {
+                try w.writeAll(h.raw_value[match.range.end..]);
+            } else {
+                try writeNormalizedEol(h.raw_value[match.range.end..], opts.eol(), w);
+            }
             try w.writeAll(opts.eol());
             return;
         }
@@ -507,7 +524,11 @@ pub const Serializer = struct {
         const trimmed = std.mem.trimEnd(u8, h.raw_value, " \t\r\n");
         try w.writeAll(h.name);
         try w.writeAll(": ");
-        try w.writeAll(trimmed);
+        if (opts.line_ending == .preserve) {
+            try w.writeAll(trimmed);
+        } else {
+            try writeNormalizedEol(trimmed, opts.eol(), w);
+        }
         if (trimmed.len > 0 and trimmed[trimmed.len - 1] == ';') {
             try w.writeAll(" boundary=\"");
         } else {
@@ -544,6 +565,62 @@ pub const Serializer = struct {
 
     fn canUseSingleHeaderFastPath(h: headerslib.Header, opts: Options) bool {
         return !opts.canonicalize and opts.line_ending == .preserve and !h.is_dirty and h.span.valid;
+    }
+
+    fn validateHeaderValueForWrite(value: []const u8, line_ending: types.LineEnding) headerslib.Error!void {
+        return if (line_ending == .preserve)
+            headerslib.Header.validateValue(value)
+        else
+            headerslib.Header.validateValueAllowLfFolding(value);
+    }
+
+    fn shouldNormalizeRawBodyEol(part: *const doclib.Part) bool {
+        if (part.kind != .leaf) {
+            return false;
+        }
+        const cte = part.cte();
+        if (cte == .quoted_printable or cte == .base64) {
+            return true;
+        }
+        return part.isEffectiveTextLeaf() and (cte == .seven_bit or cte == .eight_bit);
+    }
+
+    pub fn writeNormalizedEol(bytes: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
+        const want_crlf = std.mem.eql(u8, eol, "\r\n");
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (bytes[i] == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') {
+                if (want_crlf) {
+                    i += 2;
+                    continue;
+                }
+                if (i > start) {
+                    try w.writeAll(bytes[start..i]);
+                }
+                try w.writeAll(eol);
+                i += 2;
+                start = i;
+                continue;
+            }
+            if (bytes[i] == '\n') {
+                if (!want_crlf) {
+                    i += 1;
+                    continue;
+                }
+                if (i > start) {
+                    try w.writeAll(bytes[start..i]);
+                }
+                try w.writeAll(eol);
+                i += 1;
+                start = i;
+                continue;
+            }
+            i += 1;
+        }
+        if (start < bytes.len) {
+            try w.writeAll(bytes[start..]);
+        }
     }
 };
 
@@ -1232,4 +1309,165 @@ test "Serializer BoundaryMap spillover uses document allocator" {
 
     try std.testing.expect(mock.allocs > allocs_before);
     try std.testing.expectEqual(mock.allocs - allocs_before, mock.frees - frees_before);
+}
+
+test "Serializer normalizes folded header and text raw body EOLs when line_ending is explicit" {
+    const parserlib = @import("parser.zig");
+
+    // 1. LF-only message with LF-folded header and mixed LF/CRLF body
+    const lf_raw =
+        "Content-Type: text/plain;\n" ++
+        " charset=\"utf-8\"\n" ++
+        "\n" ++
+        "line1\nline2\r\nline3\n";
+    const doc_lf = try parserlib.parse(lf_raw, .{ .mode = .strict, .allow_bare_lf = true }, true, std.testing.allocator);
+    defer doc_lf.destroy();
+
+    // Lossless preserve reproduces exact input
+    var sink_preserve: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_preserve.deinit();
+    try Serializer.writeDoc(doc_lf, .{}, &sink_preserve.writer);
+    try std.testing.expectEqualStrings(lf_raw, sink_preserve.written());
+
+    // Explicit .crlf normalizes folded header and text/* body without doubling \r\n
+    var sink_crlf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_crlf.deinit();
+    try Serializer.writePart(doc_lf.root, .{ .line_ending = .crlf }, false, &sink_crlf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain;\r\n" ++
+            " charset=\"utf-8\"\r\n" ++
+            "\r\n" ++
+            "line1\r\nline2\r\nline3\r\n",
+        sink_crlf.written(),
+    );
+
+    // 2. Explicit .lf normalizes CRLF-folded header and CRLF text/* body to LF
+    const crlf_raw =
+        "Content-Type: text/plain;\r\n" ++
+        " charset=\"utf-8\"\r\n" ++
+        "\r\n" ++
+        "line1\r\nline2\r\n";
+    const doc_crlf = try parserlib.parse(crlf_raw, .{ .mode = .strict }, true, std.testing.allocator);
+    defer doc_crlf.destroy();
+
+    var sink_to_lf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_to_lf.deinit();
+    try Serializer.writeDoc(doc_crlf, .{ .line_ending = .lf }, &sink_to_lf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain;\n" ++
+            " charset=\"utf-8\"\n" ++
+            "\n" ++
+            "line1\nline2\n",
+        sink_to_lf.written(),
+    );
+
+    // 3. Non-text/* (application/octet-stream) binary/8bit raw bodies stay untouched under .crlf,
+    // while quoted-printable and base64 wire EOLs normalize with explicit line_ending.
+    const bin_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer bin_doc.destroy();
+    try bin_doc.root.addHeader("Content-Type", "application/octet-stream");
+    try bin_doc.root.setBodyRaw("a\nb\nc", .binary);
+
+    var sink_bin: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_bin.deinit();
+    try Serializer.writeDoc(bin_doc, .{ .line_ending = .crlf }, &sink_bin.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\na\nb\nc",
+        sink_bin.written(),
+    );
+
+    const octets_8bit_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer octets_8bit_doc.destroy();
+    try octets_8bit_doc.root.addHeader("Content-Type", "application/octet-stream");
+    try octets_8bit_doc.root.setBodyRaw("a\nb\r\nc", .eight_bit);
+
+    var sink_octets_8bit: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_octets_8bit.deinit();
+    try Serializer.writeDoc(octets_8bit_doc, .{ .line_ending = .crlf }, &sink_octets_8bit.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: 8bit\r\n\r\na\nb\r\nc",
+        sink_octets_8bit.written(),
+    );
+
+    const b64_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer b64_doc.destroy();
+    try b64_doc.root.addHeader("Content-Type", "application/octet-stream");
+    try b64_doc.root.setBodyRaw("YWJj\nZGVm\n", .base64);
+
+    var sink_b64_crlf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_b64_crlf.deinit();
+    try Serializer.writeDoc(b64_doc, .{ .line_ending = .crlf }, &sink_b64_crlf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\nZGVm\r\n",
+        sink_b64_crlf.written(),
+    );
+
+    try b64_doc.root.setBodyRaw("YWJj\r\nZGVm\r\n", .base64);
+    var sink_b64_lf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_b64_lf.deinit();
+    try Serializer.writeDoc(b64_doc, .{ .line_ending = .lf }, &sink_b64_lf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\nYWJj\nZGVm\n",
+        sink_b64_lf.written(),
+    );
+
+    const qp_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer qp_doc.destroy();
+    try qp_doc.root.addHeader("Content-Type", "text/plain; charset=\"utf-8\"");
+    try qp_doc.root.setBodyRaw("Hello caf=C3=A9=\n world!\n", .quoted_printable);
+
+    var sink_qp_preserve: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_qp_preserve.deinit();
+    try Serializer.writeDoc(qp_doc, .{ .line_ending = .preserve }, &sink_qp_preserve.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello caf=C3=A9=\n world!\n",
+        sink_qp_preserve.written(),
+    );
+
+    var sink_qp_crlf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_qp_crlf.deinit();
+    try Serializer.writeDoc(qp_doc, .{ .line_ending = .crlf }, &sink_qp_crlf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello caf=C3=A9=\r\n world!\r\n",
+        sink_qp_crlf.written(),
+    );
+
+    // 4. LF-folded multipart/mixed header + text child normalize under .crlf
+    const mp_lf =
+        "Content-Type: multipart/mixed;\n" ++
+        " boundary=\"b1\"\n" ++
+        "\n" ++
+        "--b1\n" ++
+        "Content-Type: text/plain\n" ++
+        "\n" ++
+        "hi\n" ++
+        "\n" ++
+        "--b1--";
+    const doc_mp = try parserlib.parse(mp_lf, .{ .mode = .strict, .allow_bare_lf = true }, true, std.testing.allocator);
+    defer doc_mp.destroy();
+
+    var sink_mp: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_mp.deinit();
+    try Serializer.writeDoc(doc_mp, .{ .line_ending = .crlf }, &sink_mp.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: multipart/mixed;\r\n" ++
+            " boundary=\"b1\"\r\n" ++
+            "\r\n" ++
+            "--b1\r\n" ++
+            "Content-Type: text/plain\r\n" ++
+            "\r\n" ++
+            "hi\r\n" ++
+            "\r\n" ++
+            "--b1--",
+        sink_mp.written(),
+    );
+
+    // 5. Non-folding bare LF header injection is still rejected under .crlf and .lf
+    const inj_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer inj_doc.destroy();
+    try inj_doc.root.addHeader("Subject", "ok");
+    inj_doc.root.headers.items[0].raw_value = "ok\nEvil: 1";
+    var disc: std.Io.Writer.Discarding = .init(&.{});
+    try std.testing.expectError(Error.InvalidSyntax, Serializer.writeDoc(inj_doc, .{ .line_ending = .crlf }, &disc.writer));
+    try std.testing.expectError(Error.InvalidSyntax, Serializer.writeDoc(inj_doc, .{ .line_ending = .lf }, &disc.writer));
 }

@@ -53,6 +53,53 @@ pub const DiagCode = enum {
     truncated_part,
     invalid_base64,
     invalid_quoted_printable,
+    invalid_part_count,
+    missing_security_param,
+    invalid_security_param,
+    security_protocol_mismatch,
+    unsafe_signed_cte,
+    legacy_smime_media_type,
+    invalid_smime_type,
+    unknown_micalg,
+    invalid_hp_param,
+    malformed_hp_outer,
+};
+
+pub const SmimeKind = enum {
+    none,
+    multipart_signed,
+    multipart_encrypted,
+    pkcs7_mime,
+    pkcs7_signature,
+};
+
+pub const SmimeType = enum {
+    none,
+    enveloped_data,
+    signed_data,
+    certs_only,
+    compressed_data,
+    auth_enveloped_data,
+    unknown,
+};
+
+pub const SignedBytesMode = enum {
+    wire,
+    canonical_crlf,
+};
+
+pub const HpMode = enum {
+    none,
+    clear,
+    cipher,
+    legacy_rfc8551,
+};
+
+pub const HpState = enum {
+    unprotected,
+    signed_only,
+    encrypted_only,
+    signed_and_encrypted,
 };
 
 pub const Span = struct {

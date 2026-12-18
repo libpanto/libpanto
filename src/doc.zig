@@ -524,6 +524,20 @@ pub const Part = struct {
         return headers.Header.isMultipartDigest(self.headers.items[idx].value);
     }
 
+    pub fn isMultipartSigned(self: *const Part) bool {
+        if (self.findHeader("Content-Type", 0)) |idx| {
+            return headers.Header.isMultipartSigned(self.headers.items[idx].value);
+        }
+        return false;
+    }
+
+    pub fn isMultipartEncrypted(self: *const Part) bool {
+        if (self.findHeader("Content-Type", 0)) |idx| {
+            return headers.Header.isMultipartEncrypted(self.headers.items[idx].value);
+        }
+        return false;
+    }
+
     pub fn isMessageRfc822(self: *const Part) bool {
         if (self.findHeader("Content-Type", 0)) |idx| {
             return headers.Header.isMessageRfc822(self.headers.items[idx].value);
@@ -538,6 +552,26 @@ pub const Part = struct {
     pub fn isMessageGlobal(self: *const Part) bool {
         const idx = self.findHeader("Content-Type", 0) orelse return false;
         return headers.Header.isMessageGlobal(self.headers.items[idx].value);
+    }
+
+    pub fn matchesMediaType(self: *const Part, expected_typ: []const u8, expected_sub: []const u8) bool {
+        const idx = self.findHeader("Content-Type", 0) orelse return false;
+        return headers.Header.hasMediaType(self.headers.items[idx].value, expected_typ, expected_sub);
+    }
+
+    /// Returns true if this part is a `.leaf` whose effective media type is `text/*`
+    /// (explicit `text/*` or untyped leaf outside `multipart/digest` per RFC 2045 Section 5.2).
+    pub fn isEffectiveTextLeaf(self: *const Part) bool {
+        if (self.kind != .leaf) {
+            return false;
+        }
+        if (self.findHeader("Content-Type", 0)) |ct_idx| {
+            return headers.Header.isTextMediaType(self.headers.items[ct_idx].value);
+        }
+        if (self.parent) |p| {
+            return !p.isMultipartDigest();
+        }
+        return true;
     }
 
     pub fn cteRaw(self: *const Part) []const u8 {
@@ -981,4 +1015,57 @@ test "Part leaf body and CTE: cte, bodyRaw, setBodyDecoded, setBodyRaw, decodeBo
     try std.testing.expectError(Error.InvalidState, doc.root.setBodyDecoded("x", .seven_bit));
     try std.testing.expectError(Error.InvalidState, doc.root.setBodyRaw("x", .seven_bit));
     try std.testing.expectError(Error.InvalidState, doc.root.decodeBodyToWriter(&discarding.writer));
+}
+
+test "Part.matchesMediaType and isEffectiveTextLeaf" {
+    const doc = try Document.create(std.testing.allocator, .multipart);
+    defer doc.destroy();
+
+    try doc.root.addHeader("Content-Type", "MULTIPART/ALTERNATIVE; boundary=\"b\"");
+    try std.testing.expect(doc.root.matchesMediaType("multipart", "alternative"));
+    try std.testing.expect(!doc.root.matchesMediaType("multipart", "mixed"));
+    try std.testing.expect(!doc.root.isEffectiveTextLeaf());
+
+    const msg_part = try doc.createPart(.message);
+    try std.testing.expect(!msg_part.matchesMediaType("message", "rfc822"));
+    try std.testing.expect(!msg_part.isEffectiveTextLeaf());
+    try msg_part.destroyDetached();
+
+    // Untyped leaf at root defaults to text/plain
+    const root_leaf_doc = try Document.create(std.testing.allocator, .leaf);
+    defer root_leaf_doc.destroy();
+    try std.testing.expect(root_leaf_doc.root.isEffectiveTextLeaf());
+
+    // Untyped leaf under multipart/mixed defaults to text/plain; explicit text/* is also text leaf
+    const mixed = try doc.createPart(.multipart);
+    try mixed.addHeader("Content-Type", "multipart/mixed; boundary=\"m\"");
+    try doc.root.insertChild(0, mixed);
+
+    const untyped_mixed = try doc.createPart(.leaf);
+    try mixed.insertChild(0, untyped_mixed);
+    try std.testing.expect(untyped_mixed.isEffectiveTextLeaf());
+
+    const text_plain = try doc.createPart(.leaf);
+    try text_plain.addHeader("Content-Type", "TEXT/PLAIN; charset=utf-8");
+    try mixed.insertChild(1, text_plain);
+    try std.testing.expect(text_plain.isEffectiveTextLeaf());
+
+    const text_html = try doc.createPart(.leaf);
+    try text_html.addHeader("Content-Type", "text/html");
+    try mixed.insertChild(2, text_html);
+    try std.testing.expect(text_html.isEffectiveTextLeaf());
+
+    const octets = try doc.createPart(.leaf);
+    try octets.addHeader("Content-Type", "application/octet-stream");
+    try mixed.insertChild(3, octets);
+    try std.testing.expect(!octets.isEffectiveTextLeaf());
+
+    // Untyped leaf under multipart/digest defaults to message/rfc822, not text/*
+    const digest = try doc.createPart(.multipart);
+    try digest.addHeader("Content-Type", "multipart/digest; boundary=\"d\"");
+    try doc.root.insertChild(1, digest);
+
+    const digest_child = try doc.createPart(.leaf);
+    try digest.insertChild(0, digest_child);
+    try std.testing.expect(!digest_child.isEffectiveTextLeaf());
 }

@@ -976,6 +976,8 @@ test "RFC regressions: message/global base64, comments in headers, folded NUL, a
 test "fuzz Parser, Validator, and Lossless Round-Trip" {
     const serializerlib = @import("serializer.zig");
     const validatelib = @import("validate.zig");
+    const smimelib = @import("smime.zig");
+    const hplib = @import("hp.zig");
 
     const Context = struct {
         fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
@@ -992,6 +994,8 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
                 defer doc.destroy();
 
                 _ = validatelib.validateDoc(doc, null, null);
+                _ = smimelib.inspectPart(doc.root);
+                _ = hplib.inspectPayload(doc.root, .{});
 
                 var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer sink.deinit();
@@ -1031,6 +1035,10 @@ test "fuzz Parser, Validator, and Lossless Round-Trip" {
             "Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nbody",
             "Content-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj",
             "Content-Type: multipart/mixed; boundary=\"b\"\r\nContent-Transfer-Encoding: base64\r\n\r\n--b\r\n\r\nhi\r\n--b--",
+            "Content-Type: multipart/signed; boundary=\"s\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature\r\n\r\nSIG\r\n--s--",
+            "Content-Type: application/pkcs7-mime; smime-type=\"authEnveloped-data\"; name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\r\nAQID",
+            "Content-Type: multipart/encrypted; boundary=\"e\"; protocol=\"application/pgp-encrypted\"\r\n\r\n--e\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n--e\r\nContent-Type: application/octet-stream\r\n\r\nCIPHER\r\n--e--",
+            "Content-Type: text/plain; hp=\"cipher\"; hp-legacy-display=\"1\"\r\nHP-Outer: Subject: [...]\r\nSubject: Secret\r\n\r\nSubject: Secret\r\n\r\nBody",
         },
     });
 }

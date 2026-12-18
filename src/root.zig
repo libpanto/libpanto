@@ -13,6 +13,8 @@ const parserlib = @import("parser.zig");
 const serializerlib = @import("serializer.zig");
 const validatelib = @import("validate.zig");
 const ctelib = @import("cte.zig");
+const smimelib = @import("smime.zig");
+const hplib = @import("hp.zig");
 
 pub const version_string: [:0]const u8 = build_options.version_string;
 pub const version_major: u32 = build_options.version_major;
@@ -26,6 +28,11 @@ pub const ParseMode = types.ParseMode;
 pub const DiagSeverity = types.DiagSeverity;
 pub const DiagCode = types.DiagCode;
 pub const Span = types.Span;
+pub const SmimeKind = types.SmimeKind;
+pub const SmimeType = types.SmimeType;
+pub const SignedBytesMode = types.SignedBytesMode;
+pub const HpMode = types.HpMode;
+pub const HpState = types.HpState;
 
 pub const Document = doclib.Document;
 pub const Part = doclib.Part;
@@ -43,7 +50,25 @@ pub const ValidateError = validatelib.Error;
 pub const ValidateCallback = validatelib.Callback;
 pub const ValidateResult = validatelib.Result;
 
+pub const SmimeError = smimelib.Error;
+pub const SmimeInfo = smimelib.SmimeInfo;
+pub const MicalgClass = smimelib.MicalgClass;
+pub const MicalgIterator = smimelib.MicalgIterator;
+pub const SigningPrepOptions = smimelib.SigningPrepOptions;
+pub const WrapSignedOptions = smimelib.WrapSignedOptions;
+pub const WrapPkcs7Options = smimelib.WrapPkcs7Options;
+pub const WrapEncryptedOptions = smimelib.WrapEncryptedOptions;
+
+pub const HpError = hplib.Error;
+pub const HpInfo = hplib.HpInfo;
+pub const HpCryptoContext = hplib.CryptoContext;
+pub const HpOuterField = hplib.HpOuterField;
+pub const HpHeaderPair = hplib.HeaderPair;
+pub const HpComposeOptions = hplib.ComposeOptions;
+
 pub const cte = ctelib;
+pub const smime = smimelib;
+pub const hp = hplib;
 
 /// Parses `input` into a new `Document`, copying `input` into the document arena
 /// so the caller does not need to keep `input` alive.
@@ -93,4 +118,6 @@ test {
     _ = @import("serializer.zig");
     _ = @import("validate.zig");
     _ = @import("cte.zig");
+    _ = @import("smime.zig");
+    _ = @import("hp.zig");
 }
