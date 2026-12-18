@@ -239,7 +239,7 @@ test "C ABI: every panto_* function in panto.h resolves to an exported symbol" {
             }
         }
     }
-    try std.testing.expect(fn_count >= 64);
+    try std.testing.expect(fn_count >= 86);
 }
 
 test "C ABI: S/MIME and Header Protection enums match layout, values, and conversions" {
@@ -299,4 +299,81 @@ test "C ABI: S/MIME and Header Protection enums match layout, values, and conver
     for ([_]abi.PantoHpState{ .unprotected, .signed_only, .encrypted_only, .signed_and_encrypted }) |v| {
         try std.testing.expectEqual(v, abi.PantoHpState.fromZig(v.toZig().?));
     }
+}
+
+fn expectStructLayout(comptime CType: type, comptime ZigType: type, comptime fields: []const []const u8) !void {
+    try std.testing.expectEqual(@sizeOf(CType), @sizeOf(ZigType));
+    try std.testing.expectEqual(@alignOf(CType), @alignOf(ZigType));
+    inline for (fields) |field| {
+        try std.testing.expectEqual(@offsetOf(CType, field), @offsetOf(ZigType, field));
+        try std.testing.expectEqual(@sizeOf(@FieldType(CType, field)), @sizeOf(@FieldType(ZigType, field)));
+        try std.testing.expectEqual(@alignOf(@FieldType(CType, field)), @alignOf(@FieldType(ZigType, field)));
+    }
+}
+
+test "C ABI: S/MIME and Header Protection structs match C layout" {
+    try expectStructLayout(c.panto_smime_info_t, abi.PantoSmimeInfo, &.{
+        "struct_size",
+        "kind",
+        "smime_type",
+        "smime_type_raw",
+        "protocol",
+        "micalg_raw",
+        "filename",
+        "is_legacy_media_type",
+        "detected_by_filename",
+        "signed_part",
+        "control_part",
+        "payload_part",
+    });
+
+    try expectStructLayout(c.panto_signing_prep_options_t, abi.PantoSigningPrepOptions, &.{
+        "struct_size",
+        "require_7bit",
+        "protect_mta_mangling",
+    });
+
+    try expectStructLayout(c.panto_wrap_signed_options_t, abi.PantoWrapSignedOptions, &.{
+        "struct_size",
+        "micalg",
+        "protocol",
+        "sig_filename",
+        "boundary",
+    });
+
+    try expectStructLayout(c.panto_wrap_pkcs7_options_t, abi.PantoWrapPkcs7Options, &.{
+        "struct_size",
+        "smime_type",
+        "filename",
+    });
+
+    try expectStructLayout(c.panto_wrap_encrypted_options_t, abi.PantoWrapEncryptedOptions, &.{
+        "struct_size",
+        "protocol",
+        "boundary",
+    });
+
+    try expectStructLayout(c.panto_hp_info_t, abi.PantoHpInfo, &.{
+        "struct_size",
+        "mode",
+        "protected_headers_part",
+        "body_part",
+        "has_hp_outer",
+    });
+
+    try expectStructLayout(c.panto_hp_header_t, abi.PantoHpHeader, &.{
+        "struct_size",
+        "name",
+        "value",
+    });
+
+    try expectStructLayout(c.panto_hp_compose_options_t, abi.PantoHpComposeOptions, &.{
+        "struct_size",
+        "is_encrypted",
+        "orig_headers",
+        "orig_header_count",
+        "outer_headers",
+        "outer_header_count",
+        "add_plain_legacy_display",
+    });
 }

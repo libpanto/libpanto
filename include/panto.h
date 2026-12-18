@@ -392,6 +392,111 @@ typedef struct {
  */
 typedef bool (*panto_diag_callback_t)(void *ctx, const panto_diagnostic_t *diag);
 
+/* ------------------------------------------------------------------------- *
+ *  S/MIME & RFC 9788 Header Protection Structs                              *
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Result of S/MIME entity classification and metadata inspection.
+ * Initialize with panto_smime_info_init() before passing to
+ * panto_smime_inspect_part(). All slices and part pointers are borrowed from
+ * the document and remain valid until the entity is mutated or destroyed.
+ */
+typedef struct {
+    uint32_t           struct_size;          /* must be sizeof(panto_smime_info_t) */
+    panto_smime_kind_t kind;
+    panto_smime_type_t smime_type;
+    panto_slice_t      smime_type_raw;
+    panto_slice_t      protocol;
+    panto_slice_t      micalg_raw;
+    panto_slice_t      filename;
+    bool               is_legacy_media_type;
+    bool               detected_by_filename;
+    const panto_part_t *signed_part;
+    const panto_part_t *control_part;
+    const panto_part_t *payload_part;
+} panto_smime_info_t;
+
+/**
+ * Options for preparing a MIME subtree prior to S/MIME signing or encryption.
+ * Initialize with panto_signing_prep_options_init() before overriding fields.
+ */
+typedef struct {
+    uint32_t struct_size;          /* must be sizeof(panto_signing_prep_options_t) */
+    bool     require_7bit;         /* default: true */
+    bool     protect_mta_mangling; /* default: true */
+} panto_signing_prep_options_t;
+
+/**
+ * Options for wrapping a detached signed entity and CMS signature into
+ * multipart/signed (RFC 1847 / RFC 8551).
+ * Initialize with panto_wrap_signed_options_init() before overriding fields.
+ */
+typedef struct {
+    uint32_t      struct_size;  /* must be sizeof(panto_wrap_signed_options_t) */
+    panto_slice_t micalg;       /* required, e.g. "sha-256" */
+    panto_slice_t protocol;     /* default: "application/pkcs7-signature" */
+    panto_slice_t sig_filename; /* default: "smime.p7s" */
+    panto_slice_t boundary;     /* optional explicit boundary */
+} panto_wrap_signed_options_t;
+
+/**
+ * Options for wrapping CMS DER bytes into application/pkcs7-mime.
+ * Initialize with panto_wrap_pkcs7_options_init() before overriding fields.
+ */
+typedef struct {
+    uint32_t           struct_size; /* must be sizeof(panto_wrap_pkcs7_options_t) */
+    panto_smime_type_t smime_type;  /* default: PANTO_SMIME_TYPE_NONE */
+    panto_slice_t      filename;    /* optional; empty picks standard .p7m/.p7c/.p7z */
+} panto_wrap_pkcs7_options_t;
+
+/**
+ * Options for wrapping a control part and ciphertext into multipart/encrypted.
+ * Initialize with panto_wrap_encrypted_options_init() before overriding fields.
+ */
+typedef struct {
+    uint32_t      struct_size; /* must be sizeof(panto_wrap_encrypted_options_t) */
+    panto_slice_t protocol;    /* required control media type */
+    panto_slice_t boundary;    /* optional explicit boundary */
+} panto_wrap_encrypted_options_t;
+
+/**
+ * Result of RFC 9788 Header Protection payload inspection.
+ * Initialize with panto_hp_info_init() before passing to
+ * panto_hp_inspect_payload().
+ */
+typedef struct {
+    uint32_t            struct_size;            /* must be sizeof(panto_hp_info_t) */
+    panto_hp_mode_t     mode;
+    const panto_part_t *protected_headers_part;
+    const panto_part_t *body_part;
+    bool                has_hp_outer;
+} panto_hp_info_t;
+
+/**
+ * Header name/value pair used for RFC 9788 HP-Outer parsing and composition.
+ * Callers constructing entries must set struct_size = sizeof(panto_hp_header_t).
+ */
+typedef struct {
+    uint32_t      struct_size; /* must be sizeof(panto_hp_header_t) */
+    panto_slice_t name;
+    panto_slice_t value;
+} panto_hp_header_t;
+
+/**
+ * Options for composing an RFC 9788 Cryptographic Payload in place.
+ * Initialize with panto_hp_compose_options_init() before overriding fields.
+ */
+typedef struct {
+    uint32_t                 struct_size;              /* must be sizeof(panto_hp_compose_options_t) */
+    bool                     is_encrypted;
+    const panto_hp_header_t *orig_headers;
+    size_t                   orig_header_count;
+    const panto_hp_header_t *outer_headers;
+    size_t                   outer_header_count;
+    bool                     add_plain_legacy_display;
+} panto_hp_compose_options_t;
+
 /* ========================================================================= *
  *  Initialization & Utility Helpers                                         *
  * ========================================================================= */
@@ -407,6 +512,27 @@ PANTO_API void panto_parse_options_init(panto_parse_options_t *opts);
 
 /** Populate panto_write_options_t with lossless defaults. */
 PANTO_API void panto_write_options_init(panto_write_options_t *opts);
+
+/** Initialize a panto_smime_info_t struct with valid struct_size and empty fields. */
+PANTO_API void panto_smime_info_init(panto_smime_info_t *info);
+
+/** Populate panto_signing_prep_options_t with RFC 8551 safe defaults. */
+PANTO_API void panto_signing_prep_options_init(panto_signing_prep_options_t *opts);
+
+/** Populate panto_wrap_signed_options_t with RFC 8551 PKCS#7 signature defaults. */
+PANTO_API void panto_wrap_signed_options_init(panto_wrap_signed_options_t *opts);
+
+/** Populate panto_wrap_pkcs7_options_t with empty defaults (PANTO_SMIME_TYPE_NONE). */
+PANTO_API void panto_wrap_pkcs7_options_init(panto_wrap_pkcs7_options_t *opts);
+
+/** Populate panto_wrap_encrypted_options_t with empty defaults. */
+PANTO_API void panto_wrap_encrypted_options_init(panto_wrap_encrypted_options_t *opts);
+
+/** Initialize a panto_hp_info_t struct with valid struct_size and empty fields. */
+PANTO_API void panto_hp_info_init(panto_hp_info_t *info);
+
+/** Initialize a panto_hp_compose_options_t struct with valid struct_size and empty fields. */
+PANTO_API void panto_hp_compose_options_init(panto_hp_compose_options_t *opts);
 
 /**
  * Free a panto_bytes_t returned by the library.
@@ -821,6 +947,151 @@ PANTO_API panto_status_t panto_cte_encode_to_writer(panto_cte_t cte,
                                                     panto_slice_t input,
                                                     panto_writer_t writer,
                                                     panto_error_t *err);
+
+/* ========================================================================= *
+ *  S/MIME Inspection, Preparation & Container Composition                   *
+ * ========================================================================= */
+
+/**
+ * Classify an S/MIME or RFC 1847 entity and inspect its parameters/children.
+ * Caller must initialize `out_info` with panto_smime_info_init().
+ */
+PANTO_API panto_status_t panto_smime_inspect_part(const panto_part_t *part,
+                                                panto_smime_info_t *out_info,
+                                                panto_error_t *err);
+
+/**
+ * Stream the exact signed MIME entity bytes (Child 0) of a multipart/signed
+ * entity to `writer` according to `mode`.
+ */
+PANTO_API panto_status_t panto_smime_signed_bytes_to_writer(const panto_part_t *mp_signed,
+                                                            panto_signed_bytes_mode_t mode,
+                                                            panto_writer_t writer,
+                                                            panto_error_t *err);
+
+/**
+ * Convenience wrapper around panto_smime_signed_bytes_to_writer() returning a
+ * caller-owned buffer. Free with panto_bytes_free().
+ */
+PANTO_API panto_status_t panto_smime_signed_bytes_to_bytes(const panto_part_t *mp_signed,
+                                                           panto_signed_bytes_mode_t mode,
+                                                           const panto_allocator_t *allocator,
+                                                           panto_bytes_t *out_bytes,
+                                                           panto_error_t *err);
+
+/**
+ * Prepare a MIME subtree for RFC 8551 signing or encryption in place.
+ * `opts` may be NULL to use defaults (require_7bit = true,
+ * protect_mta_mangling = true).
+ */
+PANTO_API panto_status_t panto_smime_prepare_for_signing(panto_part_t *part,
+                                                         const panto_signing_prep_options_t *opts,
+                                                         panto_error_t *err);
+
+/**
+ * Serialize `part` in canonical CRLF form suitable for CMS signature
+ * generation or digest calculation (RFC 8551 Section 3.1) to `writer`.
+ */
+PANTO_API panto_status_t panto_smime_serialize_for_signing_to_writer(const panto_part_t *part,
+                                                                     panto_writer_t writer,
+                                                                     panto_error_t *err);
+
+/**
+ * Convenience wrapper around panto_smime_serialize_for_signing_to_writer()
+ * returning a caller-owned buffer. Free with panto_bytes_free().
+ */
+PANTO_API panto_status_t panto_smime_serialize_for_signing_to_bytes(const panto_part_t *part,
+                                                                    const panto_allocator_t *allocator,
+                                                                    panto_bytes_t *out_bytes,
+                                                                    panto_error_t *err);
+
+/**
+ * Wrap a detached `signed_part` and caller-computed CMS DER `signature_der`
+ * into a new detached multipart/signed entity owned by `doc`.
+ */
+PANTO_API panto_status_t panto_smime_wrap_multipart_signed(panto_doc_t *doc,
+                                                           panto_part_t *signed_part,
+                                                           panto_slice_t signature_der,
+                                                           const panto_wrap_signed_options_t *opts,
+                                                           panto_part_t **out_part,
+                                                           panto_error_t *err);
+
+/**
+ * Wrap caller-computed CMS DER `cms_der` into a new detached
+ * application/pkcs7-mime leaf entity owned by `doc`.
+ * `opts` may be NULL to use default smime-type (none) and filename ("smime.p7m").
+ */
+PANTO_API panto_status_t panto_smime_wrap_pkcs7_mime(panto_doc_t *doc,
+                                                     panto_slice_t cms_der,
+                                                     const panto_wrap_pkcs7_options_t *opts,
+                                                     panto_part_t **out_part,
+                                                     panto_error_t *err);
+
+/**
+ * Wrap a detached `control_part` and `ciphertext` into a new detached
+ * multipart/encrypted entity owned by `doc` (RFC 1847 Section 2.2).
+ */
+PANTO_API panto_status_t panto_smime_wrap_multipart_encrypted(panto_doc_t *doc,
+                                                              panto_part_t *control_part,
+                                                              panto_slice_t ciphertext,
+                                                              const panto_wrap_encrypted_options_t *opts,
+                                                              panto_part_t **out_part,
+                                                              panto_error_t *err);
+
+/* ========================================================================= *
+ *  RFC 9788 Header Protection                                               *
+ * ========================================================================= */
+
+/**
+ * Inspect `payload_root` for RFC 9788 Header Protection (or RFC 9788 Section
+ * 4.10.1 legacy message/rfc822 fallback).
+ * Caller must initialize `out_info` with panto_hp_info_init().
+ */
+PANTO_API panto_status_t panto_hp_inspect_payload(const panto_part_t *payload_root,
+                                                  bool is_encrypted,
+                                                  bool is_sig_valid,
+                                                  panto_hp_info_t *out_info,
+                                                  panto_error_t *err);
+
+/**
+ * Evaluate the effective RFC 9788 Section 4.3 protection state of a header
+ * field `(header_name, header_value)` against `payload_root` and optional
+ * `outer_part`.
+ */
+PANTO_API panto_hp_state_t panto_hp_header_protection_state(const panto_part_t *payload_root,
+                                                            const panto_part_t *outer_part,
+                                                            panto_slice_t header_name,
+                                                            panto_slice_t header_value,
+                                                            bool is_encrypted,
+                                                            bool is_sig_valid);
+
+/**
+ * Parse an HP-Outer header value per RFC 9788 Section 4.2.1.
+ * Caller must set `out_header->struct_size = sizeof(panto_hp_header_t)`.
+ */
+PANTO_API panto_status_t panto_hp_parse_outer_header(panto_slice_t raw_value,
+                                                     panto_hp_header_t *out_header);
+
+/**
+ * Return true if `part` is a text/plain or text/html leaf within an encrypted
+ * message annotated with hp-legacy-display="1" (RFC 9788 Section 4.5.3.1).
+ */
+PANTO_API bool panto_hp_part_has_legacy_display(const panto_part_t *part,
+                                                bool is_encrypted);
+
+/**
+ * Strip a Legacy Display Element from decoded text/plain content per
+ * RFC 9788 Section 4.5.3.2. Returns a borrowed subslice into `decoded_text`,
+ * or {NULL, 0} if no blank line terminator is present.
+ */
+PANTO_API panto_slice_t panto_hp_strip_plain_legacy_display(panto_slice_t decoded_text);
+
+/**
+ * Compose an RFC 9788 Cryptographic Payload in place on `payload_root`.
+ */
+PANTO_API panto_status_t panto_hp_compose_payload(panto_part_t *payload_root,
+                                                  const panto_hp_compose_options_t *opts,
+                                                  panto_error_t *err);
 
 #ifdef __cplusplus
 }

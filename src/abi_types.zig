@@ -465,3 +465,68 @@ pub const PantoWriter = extern struct {
     ctx: ?*anyopaque,
     write: ?*const fn (ctx: ?*anyopaque, data: ?[*]const u8, len: usize) callconv(.c) PantoStatus,
 };
+
+pub const PantoSmimeInfo = extern struct {
+    struct_size: u32,
+    kind: PantoSmimeKind,
+    smime_type: PantoSmimeType,
+    smime_type_raw: PantoSlice,
+    protocol: PantoSlice,
+    micalg_raw: PantoSlice,
+    filename: PantoSlice,
+    is_legacy_media_type: bool,
+    detected_by_filename: bool,
+    signed_part: ?*const PantoPart,
+    control_part: ?*const PantoPart,
+    payload_part: ?*const PantoPart,
+};
+
+pub const PantoSigningPrepOptions = extern struct {
+    struct_size: u32,
+    require_7bit: bool,
+    protect_mta_mangling: bool,
+};
+
+pub const PantoWrapSignedOptions = extern struct {
+    struct_size: u32,
+    micalg: PantoSlice,
+    protocol: PantoSlice,
+    sig_filename: PantoSlice,
+    boundary: PantoSlice,
+};
+
+pub const PantoWrapPkcs7Options = extern struct {
+    struct_size: u32,
+    smime_type: PantoSmimeType,
+    filename: PantoSlice,
+};
+
+pub const PantoWrapEncryptedOptions = extern struct {
+    struct_size: u32,
+    protocol: PantoSlice,
+    boundary: PantoSlice,
+};
+
+pub const PantoHpInfo = extern struct {
+    struct_size: u32,
+    mode: PantoHpMode,
+    protected_headers_part: ?*const PantoPart,
+    body_part: ?*const PantoPart,
+    has_hp_outer: bool,
+};
+
+pub const PantoHpHeader = extern struct {
+    struct_size: u32,
+    name: PantoSlice,
+    value: PantoSlice,
+};
+
+pub const PantoHpComposeOptions = extern struct {
+    struct_size: u32,
+    is_encrypted: bool,
+    orig_headers: ?[*]const PantoHpHeader,
+    orig_header_count: usize,
+    outer_headers: ?[*]const PantoHpHeader,
+    outer_header_count: usize,
+    add_plain_legacy_display: bool,
+};
