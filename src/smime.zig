@@ -360,8 +360,9 @@ pub fn signedBytesSlice(mp_signed: *const doclib.Part) ?[]const u8 {
 /// - `.wire`: emits exact untouched `raw_span` bytes if clean, or falls back to
 ///   lossless `Serializer.writePart` when dirty or newly constructed.
 /// - `.canonical_crlf`: serializes Child 0 with `line_ending = .crlf` (keeping
-///   `canonicalize = false`), normalizing headers and non-binary text line
-///   endings to `\r\n` while preserving header casing/spacing and binary parts.
+///   `canonicalize = false`), normalizing headers and `text/*`,
+///   `quoted-printable`, and `base64` wire line endings to `\r\n` while
+///   preserving header casing/spacing and binary parts.
 pub fn writeSignedBytes(mp_signed: *const doclib.Part, mode: types.SignedBytesMode, w: *std.Io.Writer) Error!void {
     if (mp_signed.destroyed) {
         return Error.InvalidState;
@@ -1801,4 +1802,94 @@ test "wrapMultipartEncrypted composes RFC 1847 multipart/encrypted and validates
     try std.testing.expectError(Error.InvalidArgument, wrapMultipartEncrypted(doc2, mismatch_ctrl, "ct", .{ .protocol = "application/pkcs7-mime", .boundary = "invalid " }));
     try mismatch_ctrl.destroyDetached();
     try std.testing.expectError(Error.InvalidState, wrapMultipartEncrypted(doc2, mismatch_ctrl, "ct", .{ .protocol = "application/pkcs7-mime" }));
+}
+
+test "signedBytes .canonical_crlf normalizes quoted-printable and base64 wire EOLs" {
+    const parserlib = @import("parser.zig");
+
+    // 1. LF-stored text/plain quoted-printable entity (with soft break & trailing LF)
+    {
+        const lf_child0 =
+            "Content-Type: text/plain; charset=\"utf-8\"\n" ++
+            "Content-Transfer-Encoding: quoted-printable\n" ++
+            "\n" ++
+            "Hello canonical CRLF=\n caf=C3=A9 verification!\n";
+
+        const expected_crlf_child0 =
+            "Content-Type: text/plain; charset=\"utf-8\"\r\n" ++
+            "Content-Transfer-Encoding: quoted-printable\r\n" ++
+            "\r\n" ++
+            "Hello canonical CRLF=\r\n caf=C3=A9 verification!\r\n";
+
+        const raw =
+            "MIME-Version: 1.0\n" ++
+            "Content-Type: multipart/signed; boundary=\"outer\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256\n" ++
+            "\n" ++
+            "--outer\n" ++
+            lf_child0 ++
+            "\n--outer\n" ++
+            "Content-Type: application/pkcs7-signature\nContent-Transfer-Encoding: base64\n\nAAAA\n" ++
+            "--outer--\n";
+
+        const doc = try parserlib.parse(raw, .{ .allow_bare_lf = true }, true, std.testing.allocator);
+        defer doc.destroy();
+
+        const wire_bytes = try signedBytesAlloc(std.testing.allocator, doc.root, .wire);
+        defer std.testing.allocator.free(wire_bytes);
+        try std.testing.expectEqualStrings(lf_child0, wire_bytes);
+
+        const canon_bytes = try signedBytesAlloc(std.testing.allocator, doc.root, .canonical_crlf);
+        defer std.testing.allocator.free(canon_bytes);
+        try std.testing.expectEqualStrings(expected_crlf_child0, canon_bytes);
+    }
+
+    // 2. LF-stored multipart/mixed Child 0 with base64 attachment + binary attachment
+    {
+        const lf_child0 =
+            "Content-Type: multipart/mixed; boundary=\"inner\"\n" ++
+            "\n" ++
+            "--inner\n" ++
+            "Content-Type: application/octet-stream\n" ++
+            "Content-Transfer-Encoding: base64\n" ++
+            "\n" ++
+            "YWJj\nZGVm\n" ++
+            "--inner\n" ++
+            "Content-Type: application/octet-stream\n" ++
+            "Content-Transfer-Encoding: binary\n" ++
+            "\n" ++
+            "\x01\n\x02" ++
+            "\n--inner--\n";
+
+        const expected_crlf_child0 =
+            "Content-Type: multipart/mixed; boundary=\"inner\"\r\n" ++
+            "\r\n" ++
+            "--inner\r\n" ++
+            "Content-Type: application/octet-stream\r\n" ++
+            "Content-Transfer-Encoding: base64\r\n" ++
+            "\r\n" ++
+            "YWJj\r\nZGVm\r\n" ++
+            "--inner\r\n" ++
+            "Content-Type: application/octet-stream\r\n" ++
+            "Content-Transfer-Encoding: binary\r\n" ++
+            "\r\n" ++
+            "\x01\n\x02" ++
+            "\r\n--inner--\r\n";
+
+        const raw =
+            "MIME-Version: 1.0\n" ++
+            "Content-Type: multipart/signed; boundary=\"outer\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256\n" ++
+            "\n" ++
+            "--outer\n" ++
+            lf_child0 ++
+            "\n--outer\n" ++
+            "Content-Type: application/pkcs7-signature\n\nSIG\n" ++
+            "--outer--\n";
+
+        const doc = try parserlib.parse(raw, .{ .allow_bare_lf = true }, true, std.testing.allocator);
+        defer doc.destroy();
+
+        const canon_bytes = try signedBytesAlloc(std.testing.allocator, doc.root, .canonical_crlf);
+        defer std.testing.allocator.free(canon_bytes);
+        try std.testing.expectEqualStrings(expected_crlf_child0, canon_bytes);
+    }
 }

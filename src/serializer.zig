@@ -285,7 +285,7 @@ pub const Serializer = struct {
                     .decoded => |bytes| return try ctelib.encodeWithEol(part.cte(), bytes, opts.eol(), w),
                 };
                 if (raw_bytes) |bytes| {
-                    if (opts.line_ending != .preserve and isTextLeafForEolNorm(part)) {
+                    if (opts.line_ending != .preserve and shouldNormalizeRawBodyEol(part)) {
                         try writeNormalizedEol(bytes, opts.eol(), w);
                     } else {
                         try w.writeAll(bytes);
@@ -574,12 +574,15 @@ pub const Serializer = struct {
             headerslib.Header.validateValueAllowLfFolding(value);
     }
 
-    fn isTextLeafForEolNorm(part: *const doclib.Part) bool {
-        if (!part.isEffectiveTextLeaf()) {
+    fn shouldNormalizeRawBodyEol(part: *const doclib.Part) bool {
+        if (part.kind != .leaf) {
             return false;
         }
         const cte = part.cte();
-        return cte == .seven_bit or cte == .eight_bit;
+        if (cte == .quoted_printable or cte == .base64) {
+            return true;
+        }
+        return part.isEffectiveTextLeaf() and (cte == .seven_bit or cte == .eight_bit);
     }
 
     pub fn writeNormalizedEol(bytes: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
@@ -1358,7 +1361,8 @@ test "Serializer normalizes folded header and text raw body EOLs when line_endin
         sink_to_lf.written(),
     );
 
-    // 3. Non-text/* (application/octet-stream) and base64 raw bodies stay untouched under .crlf
+    // 3. Non-text/* (application/octet-stream) binary/8bit raw bodies stay untouched under .crlf,
+    // while quoted-printable and base64 wire EOLs normalize with explicit line_ending.
     const bin_doc = try doclib.Document.create(std.testing.allocator, .leaf);
     defer bin_doc.destroy();
     try bin_doc.root.addHeader("Content-Type", "application/octet-stream");
@@ -1372,17 +1376,60 @@ test "Serializer normalizes folded header and text raw body EOLs when line_endin
         sink_bin.written(),
     );
 
+    const octets_8bit_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer octets_8bit_doc.destroy();
+    try octets_8bit_doc.root.addHeader("Content-Type", "application/octet-stream");
+    try octets_8bit_doc.root.setBodyRaw("a\nb\r\nc", .eight_bit);
+
+    var sink_octets_8bit: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_octets_8bit.deinit();
+    try Serializer.writeDoc(octets_8bit_doc, .{ .line_ending = .crlf }, &sink_octets_8bit.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: 8bit\r\n\r\na\nb\r\nc",
+        sink_octets_8bit.written(),
+    );
+
     const b64_doc = try doclib.Document.create(std.testing.allocator, .leaf);
     defer b64_doc.destroy();
-    try b64_doc.root.addHeader("Content-Type", "text/plain");
-    try b64_doc.root.setBodyRaw("YWJj\nZGVm", .base64);
+    try b64_doc.root.addHeader("Content-Type", "application/octet-stream");
+    try b64_doc.root.setBodyRaw("YWJj\nZGVm\n", .base64);
 
-    var sink_b64: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer sink_b64.deinit();
-    try Serializer.writeDoc(b64_doc, .{ .line_ending = .crlf }, &sink_b64.writer);
+    var sink_b64_crlf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_b64_crlf.deinit();
+    try Serializer.writeDoc(b64_doc, .{ .line_ending = .crlf }, &sink_b64_crlf.writer);
     try std.testing.expectEqualStrings(
-        "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\nZGVm",
-        sink_b64.written(),
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\nZGVm\r\n",
+        sink_b64_crlf.written(),
+    );
+
+    try b64_doc.root.setBodyRaw("YWJj\r\nZGVm\r\n", .base64);
+    var sink_b64_lf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_b64_lf.deinit();
+    try Serializer.writeDoc(b64_doc, .{ .line_ending = .lf }, &sink_b64_lf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\nYWJj\nZGVm\n",
+        sink_b64_lf.written(),
+    );
+
+    const qp_doc = try doclib.Document.create(std.testing.allocator, .leaf);
+    defer qp_doc.destroy();
+    try qp_doc.root.addHeader("Content-Type", "text/plain; charset=\"utf-8\"");
+    try qp_doc.root.setBodyRaw("Hello caf=C3=A9=\n world!\n", .quoted_printable);
+
+    var sink_qp_preserve: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_qp_preserve.deinit();
+    try Serializer.writeDoc(qp_doc, .{ .line_ending = .preserve }, &sink_qp_preserve.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello caf=C3=A9=\n world!\n",
+        sink_qp_preserve.written(),
+    );
+
+    var sink_qp_crlf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink_qp_crlf.deinit();
+    try Serializer.writeDoc(qp_doc, .{ .line_ending = .crlf }, &sink_qp_crlf.writer);
+    try std.testing.expectEqualStrings(
+        "Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello caf=C3=A9=\r\n world!\r\n",
+        sink_qp_crlf.written(),
     );
 
     // 4. LF-folded multipart/mixed header + text child normalize under .crlf
