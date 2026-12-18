@@ -392,7 +392,7 @@ const Validator = struct {
 
                     if (headerlib.Header.findParam(ct.value, "micalg")) |micalg_param| {
                         var micalg_buf: [256]u8 = undefined;
-                        const micalg_val = unescapeParamToBuf(micalg_param, &micalg_buf);
+                        const micalg_val = headerlib.Header.unescapeParamBuf(micalg_param, &micalg_buf);
                         if (micalg_param.unterminated_quote or micalg_val == null or !isValidMicalgList(micalg_val.?)) {
                             self.emit(
                                 .invalid_security_param,
@@ -590,7 +590,7 @@ const Validator = struct {
             );
         }
 
-        const val = unescapeParamToBuf(protocol_param, buf) orelse {
+        const val = headerlib.Header.unescapeParamBuf(protocol_param, buf) orelse {
             self.emit(
                 .invalid_security_param,
                 .err,
@@ -699,7 +699,7 @@ const Validator = struct {
             if (headerlib.Header.isAnyPkcs7Mime(ct.value)) {
                 if (headerlib.Header.findParam(ct.value, "smime-type")) |st_param| {
                     var st_buf: [256]u8 = undefined;
-                    const st_val = unescapeParamToBuf(st_param, &st_buf);
+                    const st_val = headerlib.Header.unescapeParamBuf(st_param, &st_buf);
                     if (st_param.unterminated_quote or st_val == null or st_val.?.len == 0) {
                         self.emit(
                             .invalid_security_param,
@@ -725,7 +725,7 @@ const Validator = struct {
             // RFC 9788 Section 2.1.1 / 4.1: hp parameter
             if (headerlib.Header.findParam(ct.value, "hp")) |hp_param| {
                 var hp_buf: [256]u8 = undefined;
-                const hp_val = unescapeParamToBuf(hp_param, &hp_buf);
+                const hp_val = headerlib.Header.unescapeParamBuf(hp_param, &hp_buf);
                 if (hp_param.unterminated_quote or hp_val == null) {
                     self.emit(
                         .invalid_hp_param,
@@ -775,7 +775,7 @@ const Validator = struct {
             // RFC 9788 Section 2.1.2 / 4.5.3.1: hp-legacy-display parameter
             if (headerlib.Header.findParam(ct.value, "hp-legacy-display")) |ld_param| {
                 var ld_buf: [256]u8 = undefined;
-                const ld_val = unescapeParamToBuf(ld_param, &ld_buf);
+                const ld_val = headerlib.Header.unescapeParamBuf(ld_param, &ld_buf);
                 const valid_val = !ld_param.unterminated_quote and ld_val != null and std.mem.eql(u8, ld_val.?, "1");
                 const valid_part = part.kind == .leaf and (headerlib.Header.isTextPlain(ct.value) or headerlib.Header.isTextHtml(ct.value));
                 if (!valid_val or !valid_part) {
@@ -821,28 +821,6 @@ const Validator = struct {
         }
     }
 };
-
-fn unescapeParamToBuf(param: headerlib.Header.ParamMatch, buf: *[256]u8) ?[]const u8 {
-    if (!(param.quoted and param.has_escaped_chars)) {
-        return param.value;
-    }
-    var len: usize = 0;
-    var i: usize = 0;
-    while (i < param.value.len) {
-        if (len >= buf.len) {
-            return null;
-        }
-        if (param.value[i] == '\\' and i + 1 < param.value.len) {
-            buf[len] = param.value[i + 1];
-            i += 2;
-        } else {
-            buf[len] = param.value[i];
-            i += 1;
-        }
-        len += 1;
-    }
-    return buf[0..len];
-}
 
 fn isValidSmimeTypeValue(val: []const u8) bool {
     const registered = [_][]const u8{
@@ -1359,28 +1337,37 @@ test "validateDoc enforces RFC 1847 exact 2-part rule for multipart/signed and m
     }
 }
 
+const TestDiagCollector = struct {
+    codes: [16]types.DiagCode = undefined,
+    severities: [16]types.DiagSeverity = undefined,
+    len: usize = 0,
+
+    fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (self.len < self.codes.len) {
+            self.codes[self.len] = diag.code;
+            self.severities[self.len] = diag.severity;
+            self.len += 1;
+        }
+        return true;
+    }
+
+    fn contains(self: *const @This(), code: types.DiagCode) bool {
+        for (self.codes[0..self.len]) |c| {
+            if (c == code) return true;
+        }
+        return false;
+    }
+
+    fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
+        for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
+            if (c == code and s == sev) return true;
+        }
+        return false;
+    }
+};
+
 test "validateDoc validates RFC 1847 multipart/signed parameters and control part" {
-    const DiagCollector = struct {
-        codes: [16]types.DiagCode = undefined,
-        len: usize = 0,
-
-        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.len < self.codes.len) {
-                self.codes[self.len] = diag.code;
-                self.len += 1;
-            }
-            return true;
-        }
-
-        fn contains(self: *const @This(), code: types.DiagCode) bool {
-            for (self.codes[0..self.len]) |c| {
-                if (c == code) return true;
-            }
-            return false;
-        }
-    };
-
     const cases = [_]struct {
         root_ct: []const u8,
         child1_ct: ?[]const u8,
@@ -1485,8 +1472,8 @@ test "validateDoc validates RFC 1847 multipart/signed parameters and control par
         try c1.setBodyRaw("sig", .seven_bit);
         try doc.root.insertChild(1, c1);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         if (tc.expected_diag) |expected| {
             try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res.err);
             try std.testing.expect(col.contains(expected));
@@ -1498,27 +1485,6 @@ test "validateDoc validates RFC 1847 multipart/signed parameters and control par
 }
 
 test "validateDoc validates RFC 1847 multipart/encrypted parameters and child types" {
-    const DiagCollector = struct {
-        codes: [16]types.DiagCode = undefined,
-        len: usize = 0,
-
-        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.len < self.codes.len) {
-                self.codes[self.len] = diag.code;
-                self.len += 1;
-            }
-            return true;
-        }
-
-        fn contains(self: *const @This(), code: types.DiagCode) bool {
-            for (self.codes[0..self.len]) |c| {
-                if (c == code) return true;
-            }
-            return false;
-        }
-    };
-
     const cases = [_]struct {
         root_ct: []const u8,
         child0_ct: ?[]const u8,
@@ -1604,8 +1570,8 @@ test "validateDoc validates RFC 1847 multipart/encrypted parameters and child ty
         try c1.setBodyRaw("ciphertext", .seven_bit);
         try doc.root.insertChild(1, c1);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         if (tc.expected_diag) |expected| {
             try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res.err);
             try std.testing.expect(col.contains(expected));
@@ -1680,29 +1646,6 @@ test "validateDoc warns on 8bit or binary CTE inside multipart/signed child 0 su
 test "validateDoc hardens RFC 1847 missing-boundary security multipart and escaped protocol" {
     const parserlib = @import("parser.zig");
 
-    const DiagCollector = struct {
-        codes: [16]types.DiagCode = undefined,
-        severities: [16]types.DiagSeverity = undefined,
-        len: usize = 0,
-
-        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.len < self.codes.len) {
-                self.codes[self.len] = diag.code;
-                self.severities[self.len] = diag.severity;
-                self.len += 1;
-            }
-            return true;
-        }
-
-        fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
-            for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
-                if (c == code and s == sev) return true;
-            }
-            return false;
-        }
-    };
-
     // 1. Leniently parsed multipart/signed missing boundary falls back to .leaf;
     // validateDoc must fail with missing_security_param and invalid_part_count.
     const no_boundary =
@@ -1714,8 +1657,8 @@ test "validateDoc hardens RFC 1847 missing-boundary security multipart and escap
     defer doc_nb.destroy();
     try std.testing.expectEqual(types.PartKind.leaf, doc_nb.root.kind);
 
-    var col_nb = DiagCollector{};
-    const res_nb = validateDoc(doc_nb, &DiagCollector.cb, &col_nb);
+    var col_nb = TestDiagCollector{};
+    const res_nb = validateDoc(doc_nb, &TestDiagCollector.cb, &col_nb);
     try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res_nb.err);
     try std.testing.expect(col_nb.has(.missing_security_param, .err));
     try std.testing.expect(col_nb.has(.invalid_part_count, .err));
@@ -1737,35 +1680,13 @@ test "validateDoc hardens RFC 1847 missing-boundary security multipart and escap
     try c1.setBodyRaw("sig", .seven_bit);
     try doc_esc.root.insertChild(1, c1);
 
-    var col_esc = DiagCollector{};
-    const res_esc = validateDoc(doc_esc, &DiagCollector.cb, &col_esc);
+    var col_esc = TestDiagCollector{};
+    const res_esc = validateDoc(doc_esc, &TestDiagCollector.cb, &col_esc);
     try std.testing.expect(res_esc.err == null);
     try std.testing.expectEqual(@as(usize, 0), col_esc.len);
 }
 
 test "validateDoc validates RFC 8551 pkcs7 media types, smime-type, and S/MIME micalg" {
-    const DiagCollector = struct {
-        codes: [16]types.DiagCode = undefined,
-        severities: [16]types.DiagSeverity = undefined,
-        len: usize = 0,
-
-        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.len < self.codes.len) {
-                self.codes[self.len] = diag.code;
-                self.severities[self.len] = diag.severity;
-                self.len += 1;
-            }
-            return true;
-        }
-
-        fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
-            for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
-                if (c == code and s == sev) return true;
-            }
-            return false;
-        }
-    };
 
     // 1. application/pkcs7-mime + smime-type cases
     const pkcs7_cases = [_]struct {
@@ -1798,8 +1719,8 @@ test "validateDoc validates RFC 8551 pkcs7 media types, smime-type, and S/MIME m
         try doc.root.addHeader("Content-Type", tc.ct);
         try doc.root.setBodyRaw("YWJj", .base64);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         try std.testing.expectEqual(tc.expect_err, res.err);
         if (tc.expect_code) |code| {
             try std.testing.expect(col.has(code, tc.expect_sev));
@@ -1851,8 +1772,8 @@ test "validateDoc validates RFC 8551 pkcs7 media types, smime-type, and S/MIME m
         try c1.setBodyRaw("YWJj", .base64);
         try doc.root.insertChild(1, c1);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         try std.testing.expect(res.err == null);
         if (tc.expect_code) |code| {
             try std.testing.expect(col.has(code, .warning));
@@ -1863,28 +1784,6 @@ test "validateDoc validates RFC 8551 pkcs7 media types, smime-type, and S/MIME m
 }
 
 test "validateDoc validates RFC 9788 hp, hp-legacy-display, and HP-Outer" {
-    const DiagCollector = struct {
-        codes: [16]types.DiagCode = undefined,
-        severities: [16]types.DiagSeverity = undefined,
-        len: usize = 0,
-
-        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.len < self.codes.len) {
-                self.codes[self.len] = diag.code;
-                self.severities[self.len] = diag.severity;
-                self.len += 1;
-            }
-            return true;
-        }
-
-        fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
-            for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
-                if (c == code and s == sev) return true;
-            }
-            return false;
-        }
-    };
 
     // 1. Valid standalone decrypted payload (hp="cipher", HP-Outer, and text/plain hp-legacy-display="1")
     {
@@ -1900,8 +1799,8 @@ test "validateDoc validates RFC 9788 hp, hp-legacy-display, and HP-Outer" {
         try body.setBodyRaw("Subject: Real\r\n\r\nhello", .seven_bit);
         try doc.root.insertChild(0, body);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         try std.testing.expect(res.err == null);
         try std.testing.expectEqual(@as(usize, 0), col.len);
     }
@@ -1924,8 +1823,8 @@ test "validateDoc validates RFC 9788 hp, hp-legacy-display, and HP-Outer" {
         try c1.setBodyRaw("YWJj", .base64);
         try doc.root.insertChild(1, c1);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         try std.testing.expect(res.err == null);
         try std.testing.expectEqual(@as(usize, 0), col.len);
     }
@@ -1952,8 +1851,8 @@ test "validateDoc validates RFC 9788 hp, hp-legacy-display, and HP-Outer" {
         try child_pdf.setBodyRaw("YWJj", .base64);
         try doc.root.insertChild(1, child_pdf);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         try std.testing.expect(res.err == null);
         try std.testing.expect(col.has(.invalid_hp_param, .warning));
         try std.testing.expect(col.has(.malformed_hp_outer, .warning));
@@ -1978,8 +1877,8 @@ test "validateDoc validates RFC 9788 hp, hp-legacy-display, and HP-Outer" {
         try c1.setBodyRaw("YWJj", .base64);
         try doc.root.insertChild(1, c1);
 
-        var col = DiagCollector{};
-        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        var col = TestDiagCollector{};
+        const res = validateDoc(doc, &TestDiagCollector.cb, &col);
         try std.testing.expect(res.err == null);
         try std.testing.expect(col.has(.invalid_hp_param, .warning));
         try std.testing.expect(col.has(.malformed_hp_outer, .warning));

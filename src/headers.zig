@@ -677,30 +677,37 @@ pub const Header = struct {
         };
     }
 
+    /// Unescapes RFC 5322 Section 3.2.1 `quoted-pair` (`\X` -> `X`) from `param`
+    /// into caller-provided `buf` without heap allocation. Returns `param.value`
+    /// directly when unescaping is not needed, or `null` if `buf` is too small.
+    pub fn unescapeParamBuf(param: ParamMatch, buf: []u8) ?[]const u8 {
+        if (!(param.quoted and param.has_escaped_chars)) {
+            return param.value;
+        }
+        var len: usize = 0;
+        var i: usize = 0;
+        while (i < param.value.len) {
+            if (len >= buf.len) {
+                return null;
+            }
+            if (param.value[i] == '\\' and i + 1 < param.value.len) {
+                buf[len] = param.value[i + 1];
+                i += 2;
+            } else {
+                buf[len] = param.value[i];
+                i += 1;
+            }
+            len += 1;
+        }
+        return buf[0..len];
+    }
+
     /// Compares a single RFC 2231 `name*=charset'lang'value` match against `plain`
     /// without allocating.
     pub fn eqlRfc2231Extended(param: ParamMatch, plain: []const u8) bool {
-        if (param.quoted and param.has_escaped_chars) {
-            // Unescape into a small stack buffer (boundaries are <= 70 bytes).
-            var tmp: [256]u8 = undefined;
-            var len: usize = 0;
-            var i: usize = 0;
-            while (i < param.value.len) {
-                if (len >= tmp.len) {
-                    return false;
-                }
-                if (param.value[i] == '\\' and i + 1 < param.value.len) {
-                    tmp[len] = param.value[i + 1];
-                    i += 2;
-                } else {
-                    tmp[len] = param.value[i];
-                    i += 1;
-                }
-                len += 1;
-            }
-            return eqlRfc2231Body(tmp[0..len], plain);
-        }
-        return eqlRfc2231Body(param.value, plain);
+        var tmp: [256]u8 = undefined;
+        const raw = unescapeParamBuf(param, &tmp) orelse return false;
+        return eqlRfc2231Body(raw, plain);
     }
 
     fn eqlRfc2231Body(raw: []const u8, plain: []const u8) bool {
@@ -956,6 +963,18 @@ test "Header S/MIME media types, Content-Disposition, extractParamValue, and ext
     try std.testing.expectEqualStrings("smime.p7m", cont_val);
 
     try std.testing.expect((try Header.extractParamValue(std.testing.allocator, "attachment; size=10", "filename")) == null);
+
+    // unescapeParamBuf: zero-copy fast path, stack-buffer unescaping, and overflow check
+    const plain_param = Header.findParam("attachment; filename=\"smime.p7m\"", "filename").?;
+    var stack_buf: [16]u8 = undefined;
+    const unescaped_fast = Header.unescapeParamBuf(plain_param, &stack_buf).?;
+    try std.testing.expectEqual(plain_param.value.ptr, unescaped_fast.ptr);
+    try std.testing.expectEqualStrings("smime.p7m", unescaped_fast);
+
+    const esc_param = Header.findParam("attachment; filename=\"s\\\"mime.p7m\"", "filename").?;
+    try std.testing.expectEqualStrings("s\"mime.p7m", Header.unescapeParamBuf(esc_param, &stack_buf).?);
+    var tiny_buf: [4]u8 = undefined;
+    try std.testing.expect(Header.unescapeParamBuf(esc_param, &tiny_buf) == null);
 
     // Case-insensitive extension check
     try std.testing.expect(Header.hasFileExtensionIgnoreCase("smime.P7M", ".p7m"));
