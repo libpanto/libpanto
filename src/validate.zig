@@ -10,6 +10,8 @@ const ctelib = @import("cte.zig");
 const doclib = @import("doc.zig");
 const headerlib = @import("headers.zig");
 const serializerlib = @import("serializer.zig");
+const smimelib = @import("smime.zig");
+const hplib = @import("hp.zig");
 
 pub const Error = error{
     InvalidState,
@@ -621,33 +623,29 @@ const Validator = struct {
         ct: headerlib.Header,
         value: []const u8,
     ) void {
-        var it = std.mem.splitScalar(u8, value, ',');
-        while (it.next()) |raw_part| {
+        var it = smimelib.MicalgIterator.init(value);
+        while (it.next()) |tok| {
             if (self.stopped) {
                 return;
             }
-            const tok = headerlib.Header.singleToken(raw_part) orelse continue;
-            if (isModernSmimeMicalg(tok)) {
-                continue;
-            }
-            if (isHistoricalSmimeMicalg(tok)) {
-                self.emit(
+            switch (smimelib.classifyMicalg(tok)) {
+                .modern => continue,
+                .historical => self.emit(
                     .unknown_micalg,
                     .warning,
                     ct.span,
                     "multipart/signed uses historical or deprecated S/MIME micalg token (RFC 8551)",
                     part,
                     null,
-                );
-            } else {
-                self.emit(
+                ),
+                .unknown => self.emit(
                     .unknown_micalg,
                     .warning,
                     ct.span,
                     "multipart/signed uses unrecognized S/MIME micalg token (RFC 8551)",
                     part,
                     null,
-                );
+                ),
             }
         }
     }
@@ -709,7 +707,7 @@ const Validator = struct {
                             part,
                             null,
                         );
-                    } else if (!isValidSmimeTypeValue(st_val.?)) {
+                    } else if (!smimelib.isValidSmimeTypeValue(st_val.?)) {
                         self.emit(
                             .invalid_smime_type,
                             .warning,
@@ -799,7 +797,7 @@ const Validator = struct {
             if (!headerlib.Header.eqlIgnoreCase(h.name, "HP-Outer")) {
                 continue;
             }
-            if (!isValidHpOuterValue(h.value)) {
+            if (!hplib.isValidHpOuterAbnf(h.value)) {
                 self.emit(
                     .malformed_hp_outer,
                     .warning,
@@ -821,94 +819,6 @@ const Validator = struct {
         }
     }
 };
-
-fn isValidSmimeTypeValue(val: []const u8) bool {
-    const registered = [_][]const u8{
-        "enveloped-data",
-        "signed-data",
-        "certs-only",
-        "compressed-data",
-        "authEnveloped-data",
-        "signed-receipt",
-        "CMC-Request",
-        "CMC-Response",
-        "enveloped-x400",
-        "signed-x400",
-        "server-generated-key",
-    };
-    for (registered) |item| {
-        if (std.mem.eql(u8, val, item)) {
-            return true;
-        }
-    }
-    if (std.mem.startsWith(u8, val, "OID.")) {
-        const oid = val["OID.".len..];
-        if (oid.len == 0 or oid[0] == '.' or oid[oid.len - 1] == '.') {
-            return false;
-        }
-        var prev_dot = false;
-        for (oid) |c| {
-            if (c == '.') {
-                if (prev_dot) return false;
-                prev_dot = true;
-            } else if (c >= '0' and c <= '9') {
-                prev_dot = false;
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
-fn isModernSmimeMicalg(tok: []const u8) bool {
-    const modern = [_][]const u8{
-        "sha-224",
-        "sha-256",
-        "sha-384",
-        "sha-512",
-        "shake-128",
-        "shake-256",
-        "shake128",
-        "shake256",
-        "unknown",
-    };
-    for (modern) |item| {
-        if (std.ascii.eqlIgnoreCase(tok, item)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn isHistoricalSmimeMicalg(tok: []const u8) bool {
-    const historical = [_][]const u8{
-        "md5",
-        "sha-1",
-        "sha1",
-        "rsa-md5",
-        "rsa-sha1",
-    };
-    for (historical) |item| {
-        if (std.ascii.eqlIgnoreCase(tok, item)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Validates RFC 9788 Section 2.2.1 `hp-outer` body: `[FWS] field-name ": " hp-outer-value`.
-fn isValidHpOuterValue(value: []const u8) bool {
-    const trimmed = std.mem.trimStart(u8, value, " \t");
-    const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return false;
-    if (colon == 0 or colon + 1 >= trimmed.len or trimmed[colon + 1] != ' ') {
-        return false;
-    }
-    headerlib.Header.validateName(trimmed[0..colon]) catch return false;
-    headerlib.Header.validateValue(trimmed[colon + 2 ..]) catch return false;
-    return true;
-}
 
 fn getContentId(part: *const doclib.Part) ?[]const u8 {
     const idx = part.findHeader("Content-ID", 0) orelse return null;
