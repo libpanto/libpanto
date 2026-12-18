@@ -1,15 +1,17 @@
-//! S/MIME inspection, parameter classification, and exact `multipart/signed`
-//! signed-bytes extraction (RFC 1847, RFC 8551, RFC 7114).
+//! S/MIME inspection, parameter classification, exact `multipart/signed`
+//! signed-bytes extraction, RFC 8551 signing preparation, and zero-crypto
+//! container composition (RFC 1847, RFC 8551, RFC 7114).
 //!
-//! All inspection and signed-bytes extraction functions are const-safe and
-//! never mutate `Document` or `Part`. Zero cryptographic primitives or ASN.1
-//! DER parsing live in this module.
+//! Inspection and signed-bytes extraction functions are const-safe and never
+//! mutate `Document` or `Part`. Zero cryptographic primitives or ASN.1 DER
+//! parsing live in this module.
 
 const std = @import("std");
 const types = @import("types.zig");
 const doclib = @import("doc.zig");
 const headerslib = @import("headers.zig");
 const serializerlib = @import("serializer.zig");
+const ctelib = @import("cte.zig");
 
 pub const Error = error{
     InvalidArgument,
@@ -401,6 +403,435 @@ pub fn signedBytesAlloc(
         return e;
     };
     return try out.toOwnedSlice();
+}
+
+pub const SigningPrepOptions = struct {
+    require_7bit: bool = true,
+    protect_mta_mangling: bool = true,
+};
+
+pub const WrapSignedOptions = struct {
+    micalg: []const u8,
+    protocol: []const u8 = "application/pkcs7-signature",
+    sig_filename: []const u8 = "smime.p7s",
+    boundary: []const u8 = "",
+};
+
+pub const WrapPkcs7Options = struct {
+    smime_type: types.SmimeType,
+    filename: []const u8 = "",
+};
+
+pub const WrapEncryptedOptions = struct {
+    protocol: []const u8,
+    boundary: []const u8 = "",
+};
+
+fn mapDocError(err: doclib.Error) Error {
+    return switch (err) {
+        error.InvalidArgument => Error.InvalidArgument,
+        error.InvalidState => Error.InvalidState,
+        error.InvalidHeader => Error.InvalidSyntax,
+        error.NotFound, error.OutOfRange => Error.InvalidState,
+        error.OutOfMemory => Error.OutOfMemory,
+        error.UnsupportedEncoding => Error.UnsupportedEncoding,
+        error.EncodingViolation => Error.EncodingViolation,
+        error.InvalidSyntax => Error.InvalidSyntax,
+        error.WriteFailed => Error.WriteFailed,
+    };
+}
+
+fn hasBareLf(bytes: []const u8) bool {
+    for (bytes, 0..) |b, i| {
+        if (b == '\n' and (i == 0 or bytes[i - 1] != '\r')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hasFromLine(bytes: []const u8) bool {
+    if (std.mem.startsWith(u8, bytes, "From ")) {
+        return true;
+    }
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, bytes, i, '\n')) |nl_idx| {
+        const next = nl_idx + 1;
+        if (std.mem.startsWith(u8, bytes[next..], "From ")) {
+            return true;
+        }
+        i = next;
+    }
+    return false;
+}
+
+fn hasTrailingWhitespace(bytes: []const u8) bool {
+    for (bytes, 0..) |b, i| {
+        if (b == ' ' or b == '\t') {
+            if (i + 1 == bytes.len) {
+                return true;
+            }
+            if (bytes[i + 1] == '\n') {
+                return true;
+            }
+            if (bytes[i + 1] == '\r' and i + 2 < bytes.len and bytes[i + 2] == '\n') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn validateParamFilename(filename: []const u8) Error!void {
+    if (filename.len == 0) {
+        return Error.InvalidArgument;
+    }
+    for (filename) |c| {
+        if (c == '"' or c == '\\' or c < 32 or c == 127) {
+            return Error.InvalidArgument;
+        }
+    }
+    headerslib.Header.validateValue(filename) catch return Error.InvalidArgument;
+}
+
+fn smimeTypeToken(smime_type: types.SmimeType) Error!?[]const u8 {
+    return switch (smime_type) {
+        .none => null,
+        .enveloped_data => "enveloped-data",
+        .signed_data => "signed-data",
+        .certs_only => "certs-only",
+        .compressed_data => "compressed-data",
+        .auth_enveloped_data => "authEnveloped-data",
+        .unknown => Error.InvalidArgument,
+    };
+}
+
+/// Prepares a MIME subtree for RFC 8551 Section 3.1 signing or encryption:
+/// - Text leaves (`isEffectiveTextLeaf()`) have bare LF normalized to CRLF.
+/// - When `opts.require_7bit`, leaf bodies are converted to 7-bit-safe CTEs
+///   (and `"From "` / trailing-whitespace MTA hazards are protected when
+///   `opts.protect_mta_mangling` is true) while leaving already compliant
+///   `base64`, `7bit`, and `quoted-printable` raw parts untouched.
+/// - Multiparts are prepared post-order and assigned a persisted,
+///   collision-free boundary under canonical CRLF serialization when missing,
+///   invalid, or colliding.
+pub fn prepareForSigning(part: *doclib.Part, opts: SigningPrepOptions) Error!void {
+    if (part.destroyed) {
+        return Error.InvalidState;
+    }
+
+    switch (part.kind) {
+        .leaf => {
+            const is_text = part.isEffectiveTextLeaf();
+            const cur_cte = part.cte();
+            if (cur_cte == .unknown) {
+                return Error.UnsupportedEncoding;
+            }
+
+            if (cur_cte == .base64) {
+                switch (part.body) {
+                    .empty => return,
+                    .raw => |raw_bytes| {
+                        var discarding: std.Io.Writer.Discarding = .init(&.{});
+                        try ctelib.decode(.base64, raw_bytes, &discarding.writer);
+                        return;
+                    },
+                    .decoded => |bytes| {
+                        if (is_text and hasBareLf(bytes)) {
+                            var norm_writer: std.Io.Writer.Allocating = .init(part.doc.backing);
+                            defer norm_writer.deinit();
+                            serializerlib.Serializer.writeNormalizedEol(bytes, "\r\n", &norm_writer.writer) catch |e| {
+                                if (e == error.WriteFailed) return Error.OutOfMemory;
+                                return e;
+                            };
+                            part.setBodyDecoded(norm_writer.written(), .base64) catch |e| return mapDocError(e);
+                        }
+                        return;
+                    },
+                }
+            }
+
+            var decoded_owned: ?[]u8 = null;
+            defer if (decoded_owned) |buf| part.doc.backing.free(buf);
+
+            const payload: []const u8 = switch (part.body) {
+                .empty => "",
+                .decoded => |bytes| bytes,
+                .raw => blk: {
+                    const buf = part.decodeBodyAlloc(part.doc.backing) catch |e| return mapDocError(e);
+                    decoded_owned = buf;
+                    break :blk buf;
+                },
+            };
+
+            var norm_owned: ?[]u8 = null;
+            defer if (norm_owned) |buf| part.doc.backing.free(buf);
+
+            var effective_payload = payload;
+            var was_normalized = false;
+            if (is_text and hasBareLf(payload)) {
+                var norm_writer: std.Io.Writer.Allocating = .init(part.doc.backing);
+                defer norm_writer.deinit();
+                serializerlib.Serializer.writeNormalizedEol(payload, "\r\n", &norm_writer.writer) catch |e| {
+                    if (e == error.WriteFailed) return Error.OutOfMemory;
+                    return e;
+                };
+                norm_owned = try norm_writer.toOwnedSlice();
+                effective_payload = norm_owned.?;
+                was_normalized = true;
+            }
+
+            const has_from_line = is_text and opts.protect_mta_mangling and hasFromLine(effective_payload);
+            const has_trailing_ws = is_text and opts.protect_mta_mangling and hasTrailingWhitespace(effective_payload);
+
+            if (opts.require_7bit) {
+                switch (part.body) {
+                    .empty => {
+                        if (cur_cte == .seven_bit) {
+                            return;
+                        }
+                    },
+                    .raw => |raw_bytes| {
+                        if (cur_cte == .seven_bit and
+                            !was_normalized and
+                            ctelib.findTextCteViolation(effective_payload, 0x7f) == null and
+                            !has_from_line and
+                            !has_trailing_ws)
+                        {
+                            return;
+                        }
+                        if (cur_cte == .quoted_printable and
+                            !was_normalized and
+                            ctelib.findTextCteViolation(raw_bytes, 0x7f) == null and
+                            (!is_text or !opts.protect_mta_mangling or (!hasFromLine(raw_bytes) and !hasTrailingWhitespace(raw_bytes))))
+                        {
+                            return;
+                        }
+                    },
+                    .decoded => {
+                        if (cur_cte == .seven_bit and
+                            !was_normalized and
+                            ctelib.findTextCteViolation(effective_payload, 0x7f) == null and
+                            !has_from_line and
+                            !has_trailing_ws)
+                        {
+                            return;
+                        }
+                    },
+                }
+
+                const chosen_cte: types.CTE = if (has_from_line)
+                    .base64
+                else blk: {
+                    const auto_cte = ctelib.selectAuto(effective_payload);
+                    break :blk if (auto_cte == .seven_bit and has_trailing_ws) .quoted_printable else auto_cte;
+                };
+                part.setBodyDecoded(effective_payload, chosen_cte) catch |e| return mapDocError(e);
+            } else {
+                if (was_normalized and (cur_cte == .seven_bit or cur_cte == .eight_bit)) {
+                    part.setBodyDecoded(effective_payload, cur_cte) catch |e| return mapDocError(e);
+                }
+            }
+        },
+        .message => {
+            if (part.children.items.len > 1) {
+                return Error.InvalidState;
+            }
+            if (part.children.items.len == 1) {
+                try prepareForSigning(part.children.items[0], opts);
+            }
+        },
+        .multipart => {
+            for (part.children.items) |child| {
+                try prepareForSigning(child, opts);
+            }
+            const canon_opts: serializerlib.Options = .{ .canonicalize = true, .line_ending = .crlf };
+            const needs_boundary = part.boundary.len == 0 or
+                !doclib.Part.isValidBoundary(part.boundary) or
+                try serializerlib.Serializer.boundaryCollides(part, canon_opts, part.boundary);
+
+            if (needs_boundary) {
+                var buf: [70]u8 = undefined;
+                var counter: u32 = 1;
+                while (counter <= 100_000) : (counter += 1) {
+                    const candidate = std.fmt.bufPrint(&buf, "----=_Part_{x:0>8}", .{counter}) catch return Error.InvalidState;
+                    if (!(try serializerlib.Serializer.boundaryCollides(part, canon_opts, candidate))) {
+                        part.setBoundary(candidate) catch |e| return mapDocError(e);
+                        return;
+                    }
+                }
+                return Error.BoundaryCollision;
+            }
+        },
+    }
+}
+
+/// Serializes `part` in canonical CRLF form suitable for CMS signature
+/// generation or digest calculation (RFC 8551 Section 3.1).
+pub fn serializeForSigning(part: *const doclib.Part, w: *std.Io.Writer) Error!void {
+    return serializerlib.Serializer.writePart(
+        part,
+        .{ .canonicalize = true, .line_ending = .crlf, .regenerate_colliding_boundary = true },
+        false,
+        w,
+    );
+}
+
+/// Wraps a detached `signed_part` and caller-computed CMS DER `signature_der`
+/// into a detached `multipart/signed` part owned by `doc`. Never mutates
+/// `signed_part`'s headers, body, or dirty flags so signed octets remain
+/// byte-identical.
+pub fn wrapMultipartSigned(
+    doc: *doclib.Document,
+    signed_part: *doclib.Part,
+    signature_der: []const u8,
+    opts: WrapSignedOptions,
+) Error!*doclib.Part {
+    if (signed_part.doc != doc) {
+        return Error.InvalidArgument;
+    }
+    if (signed_part.destroyed or !signed_part.isDetached()) {
+        return Error.InvalidState;
+    }
+    if (!headerslib.Header.isValidMicalgList(opts.micalg)) {
+        return Error.InvalidArgument;
+    }
+    if (headerslib.Header.parseExactMediaType(opts.protocol) == null) {
+        return Error.InvalidArgument;
+    }
+    const trimmed_micalg = std.mem.trim(u8, opts.micalg, " \t");
+    if (std.mem.indexOfScalar(u8, trimmed_micalg, '"') != null) {
+        return Error.InvalidArgument;
+    }
+    const trimmed_protocol = std.mem.trim(u8, opts.protocol, " \t");
+    const sig_filename = if (opts.sig_filename.len == 0) "smime.p7s" else opts.sig_filename;
+    try validateParamFilename(sig_filename);
+    if (opts.boundary.len > 0 and !doclib.Part.isValidBoundary(opts.boundary)) {
+        return Error.InvalidArgument;
+    }
+
+    const quote_micalg = std.mem.indexOfAny(u8, trimmed_micalg, ", \t") != null;
+    const mp_ct = if (quote_micalg)
+        try std.fmt.allocPrint(doc.backing, "multipart/signed; protocol=\"{s}\"; micalg=\"{s}\"", .{ trimmed_protocol, trimmed_micalg })
+    else
+        try std.fmt.allocPrint(doc.backing, "multipart/signed; protocol=\"{s}\"; micalg={s}", .{ trimmed_protocol, trimmed_micalg });
+    defer doc.backing.free(mp_ct);
+    headerslib.Header.validateValue(mp_ct) catch return Error.InvalidArgument;
+
+    const sig_ct = try std.fmt.allocPrint(doc.backing, "{s}; name=\"{s}\"", .{ trimmed_protocol, sig_filename });
+    defer doc.backing.free(sig_ct);
+    headerslib.Header.validateValue(sig_ct) catch return Error.InvalidArgument;
+
+    const sig_cd = try std.fmt.allocPrint(doc.backing, "attachment; filename=\"{s}\"", .{sig_filename});
+    defer doc.backing.free(sig_cd);
+    headerslib.Header.validateValue(sig_cd) catch return Error.InvalidArgument;
+
+    const container = doc.createPart(.multipart) catch |e| return mapDocError(e);
+    errdefer container.destroyDetached() catch {};
+
+    container.setHeader("Content-Type", mp_ct) catch |e| return mapDocError(e);
+    if (opts.boundary.len > 0) {
+        container.setBoundary(opts.boundary) catch |e| return mapDocError(e);
+    }
+
+    const sig_part = doc.createPart(.leaf) catch |e| return mapDocError(e);
+    errdefer if (sig_part.isDetached()) sig_part.destroyDetached() catch {};
+
+    sig_part.setHeader("Content-Type", sig_ct) catch |e| return mapDocError(e);
+    sig_part.setHeader("Content-Disposition", sig_cd) catch |e| return mapDocError(e);
+    sig_part.setBodyDecoded(signature_der, .base64) catch |e| return mapDocError(e);
+
+    container.insertChild(0, signed_part) catch |e| return mapDocError(e);
+    errdefer _ = container.detachChild(0) catch {};
+
+    container.insertChild(1, sig_part) catch |e| return mapDocError(e);
+    return container;
+}
+
+/// Wraps caller-computed CMS DER `cms_der` into a detached
+/// `application/pkcs7-mime` leaf part owned by `doc` using RFC 8551 media
+/// types and exact IANA `smime-type` casing.
+pub fn wrapPkcs7Mime(
+    doc: *doclib.Document,
+    cms_der: []const u8,
+    opts: WrapPkcs7Options,
+) Error!*doclib.Part {
+    const smime_type_str = try smimeTypeToken(opts.smime_type);
+    const filename = if (opts.filename.len > 0) opts.filename else switch (opts.smime_type) {
+        .certs_only => "smime.p7c",
+        .compressed_data => "smime.p7z",
+        .enveloped_data, .auth_enveloped_data, .signed_data, .none => "smime.p7m",
+        .unknown => return Error.InvalidArgument,
+    };
+    try validateParamFilename(filename);
+
+    const ct_val = if (smime_type_str) |st|
+        try std.fmt.allocPrint(doc.backing, "application/pkcs7-mime; smime-type={s}; name=\"{s}\"", .{ st, filename })
+    else
+        try std.fmt.allocPrint(doc.backing, "application/pkcs7-mime; name=\"{s}\"", .{filename});
+    defer doc.backing.free(ct_val);
+    headerslib.Header.validateValue(ct_val) catch return Error.InvalidArgument;
+
+    const cd_val = try std.fmt.allocPrint(doc.backing, "attachment; filename=\"{s}\"", .{filename});
+    defer doc.backing.free(cd_val);
+    headerslib.Header.validateValue(cd_val) catch return Error.InvalidArgument;
+
+    const part = doc.createPart(.leaf) catch |e| return mapDocError(e);
+    errdefer part.destroyDetached() catch {};
+
+    part.setHeader("Content-Type", ct_val) catch |e| return mapDocError(e);
+    part.setHeader("Content-Disposition", cd_val) catch |e| return mapDocError(e);
+    part.setBodyDecoded(cms_der, .base64) catch |e| return mapDocError(e);
+    return part;
+}
+
+/// Wraps a detached `control_part` (whose `Content-Type` must match
+/// `opts.protocol`) and `ciphertext` into a detached `multipart/encrypted`
+/// part owned by `doc` per RFC 1847 Section 2.2.
+pub fn wrapMultipartEncrypted(
+    doc: *doclib.Document,
+    control_part: *doclib.Part,
+    ciphertext: []const u8,
+    opts: WrapEncryptedOptions,
+) Error!*doclib.Part {
+    if (control_part.doc != doc) {
+        return Error.InvalidArgument;
+    }
+    if (control_part.destroyed or !control_part.isDetached()) {
+        return Error.InvalidState;
+    }
+    const mt = headerslib.Header.parseExactMediaType(opts.protocol) orelse return Error.InvalidArgument;
+    if (!control_part.matchesMediaType(mt.typ, mt.sub)) {
+        return Error.InvalidArgument;
+    }
+    if (opts.boundary.len > 0 and !doclib.Part.isValidBoundary(opts.boundary)) {
+        return Error.InvalidArgument;
+    }
+
+    const trimmed_protocol = std.mem.trim(u8, opts.protocol, " \t");
+    const mp_ct = try std.fmt.allocPrint(doc.backing, "multipart/encrypted; protocol=\"{s}\"", .{trimmed_protocol});
+    defer doc.backing.free(mp_ct);
+    headerslib.Header.validateValue(mp_ct) catch return Error.InvalidArgument;
+
+    const container = doc.createPart(.multipart) catch |e| return mapDocError(e);
+    errdefer container.destroyDetached() catch {};
+
+    container.setHeader("Content-Type", mp_ct) catch |e| return mapDocError(e);
+    if (opts.boundary.len > 0) {
+        container.setBoundary(opts.boundary) catch |e| return mapDocError(e);
+    }
+
+    const payload_part = doc.createPart(.leaf) catch |e| return mapDocError(e);
+    errdefer if (payload_part.isDetached()) payload_part.destroyDetached() catch {};
+
+    payload_part.setHeader("Content-Type", "application/octet-stream") catch |e| return mapDocError(e);
+    payload_part.setBodyDecoded(ciphertext, .auto) catch |e| return mapDocError(e);
+
+    container.insertChild(0, control_part) catch |e| return mapDocError(e);
+    errdefer _ = container.detachChild(0) catch {};
+
+    container.insertChild(1, payload_part) catch |e| return mapDocError(e);
+    return container;
 }
 
 test "parseSmimeType and isValidSmimeTypeValue enforce exact case and OID syntax" {
@@ -941,4 +1372,433 @@ test "signedBytes dirty Child 0 fallback and error handling" {
         try std.testing.expect(signedBytesSlice(mp) == null);
         try std.testing.expectError(Error.InvalidState, signedBytesAlloc(std.testing.allocator, mp, .wire));
     }
+}
+
+test "prepareForSigning normalizes text CRLF, protects MTA hazards, and leaves compliant raw parts untouched" {
+    const parserlib = @import("parser.zig");
+    const alloc = std.testing.allocator;
+
+    // 1. Bare LF text -> CRLF + 7bit; 8bit pure ASCII -> upgraded to 7bit
+    {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+        try doc.root.addHeader("Content-Type", "text/plain; charset=utf-8");
+        try doc.root.setBodyDecoded("Line 1\nLine 2\n", .eight_bit);
+
+        try prepareForSigning(doc.root, .{});
+        try std.testing.expectEqual(types.CTE.seven_bit, doc.root.cte());
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try serializeForSigning(doc.root, &out.writer);
+        try std.testing.expectEqualStrings(
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nLine 1\r\nLine 2\r\n",
+            out.written(),
+        );
+    }
+
+    // 2. "From " line triggers base64 when protect_mta_mangling = true, stays 7bit when false
+    {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+        try doc.root.addHeader("Content-Type", "text/plain");
+        try doc.root.setBodyDecoded("Hello\nFrom Alice\n", .seven_bit);
+
+        try prepareForSigning(doc.root, .{ .protect_mta_mangling = false });
+        try std.testing.expectEqual(types.CTE.seven_bit, doc.root.cte());
+
+        try prepareForSigning(doc.root, .{ .protect_mta_mangling = true });
+        try std.testing.expectEqual(types.CTE.base64, doc.root.cte());
+
+        const decoded = try doc.root.decodeBodyAlloc(alloc);
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings("Hello\r\nFrom Alice\r\n", decoded);
+    }
+
+    // 3. Trailing space/tab before EOL or EOF triggers quoted-printable
+    {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+        try doc.root.addHeader("Content-Type", "text/plain");
+        try doc.root.setBodyDecoded("hello \r\nworld\t", .seven_bit);
+
+        try prepareForSigning(doc.root, .{});
+        try std.testing.expectEqual(types.CTE.quoted_printable, doc.root.cte());
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try serializeForSigning(doc.root, &out.writer);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "hello=20\r\nworld=09") != null);
+    }
+
+    // 4. require_7bit = false preserves 8bit CTE while normalizing bare LF -> CRLF
+    {
+        const raw = "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\nH\xc3\xa9llo\n";
+        const doc = try parserlib.parse(raw, .{ .allow_bare_lf = true }, true, alloc);
+        defer doc.destroy();
+
+        try prepareForSigning(doc.root, .{ .require_7bit = false });
+        try std.testing.expectEqual(types.CTE.eight_bit, doc.root.cte());
+        const decoded = try doc.root.decodeBodyAlloc(alloc);
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings("H\xc3\xa9llo\r\n", decoded);
+    }
+
+    // 5. Binary leaf is NOT CRLF-normalized and converts binary -> base64 under require_7bit
+    {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+        try doc.root.addHeader("Content-Type", "application/octet-stream");
+        try doc.root.setBodyDecoded("\x01\n\x02\x00", .binary);
+
+        try prepareForSigning(doc.root, .{});
+        try std.testing.expectEqual(types.CTE.base64, doc.root.cte());
+        const decoded = try doc.root.decodeBodyAlloc(alloc);
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings("\x01\n\x02\x00", decoded);
+    }
+
+    // 6. Compliant raw 7bit, base64, and escaped QP stay untouched (not dirtied); invalid base64 or unknown CTE fail
+    {
+        const raw_ok =
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n" ++
+            "\r\n" ++
+            "--m\r\n" ++
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n\r\nClean CRLF\r\n" ++
+            "--m\r\n" ++
+            "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nAQID\r\n" ++
+            "--m\r\n" ++
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=46rom Alice=20\r\n" ++
+            "--m--\r\n";
+        const doc = try parserlib.parse(raw_ok, .{}, true, alloc);
+        defer doc.destroy();
+
+        try prepareForSigning(doc.root, .{});
+        try std.testing.expect(!doc.root.dirty);
+        try std.testing.expect(!doc.root.children.items[0].dirty);
+        try std.testing.expect(!doc.root.children.items[1].dirty);
+        try std.testing.expect(!doc.root.children.items[2].dirty);
+    }
+
+    // 7. Raw QP with unescaped leading "From " is re-encoded to base64
+    {
+        const raw_qp_from =
+            "Content-Type: text/plain\r\n" ++
+            "Content-Transfer-Encoding: quoted-printable\r\n" ++
+            "\r\n" ++
+            "From Alice\r\n";
+        const doc = try parserlib.parse(raw_qp_from, .{}, true, alloc);
+        defer doc.destroy();
+
+        try prepareForSigning(doc.root, .{});
+        try std.testing.expectEqual(types.CTE.base64, doc.root.cte());
+    }
+
+    // 8. Invalid raw base64 and unknown CTE errors
+    {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+        try doc.root.setBodyRaw("!!!not-base64!!!", .base64);
+        try std.testing.expectError(Error.InvalidSyntax, prepareForSigning(doc.root, .{}));
+
+        try doc.root.setHeader("Content-Transfer-Encoding", "x-custom");
+        try doc.root.setBodyRaw("abc", .unknown);
+        try std.testing.expectError(Error.UnsupportedEncoding, prepareForSigning(doc.root, .{}));
+    }
+
+    // 9. Multipart colliding boundary is regenerated and persisted, and nested message/multipart are prepared
+    {
+        const doc = try doclib.Document.create(alloc, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"dup\"");
+        try doc.root.setBoundary("dup");
+
+        const msg = try doc.createPart(.message);
+        try msg.addHeader("Content-Type", "message/rfc822");
+        const inner = try doc.createPart(.leaf);
+        try inner.addHeader("Content-Type", "text/plain");
+        try inner.setBodyDecoded("body mentions --dup\n", .seven_bit);
+        try msg.insertChild(0, inner);
+        try doc.root.insertChild(0, msg);
+
+        try prepareForSigning(doc.root, .{});
+        try std.testing.expect(!std.mem.eql(u8, "dup", doc.root.boundary));
+        try std.testing.expect(doc.root.boundary.len > 0);
+        try std.testing.expect(!(try serializerlib.Serializer.boundaryCollides(doc.root, .{ .canonicalize = true, .line_ending = .crlf }, doc.root.boundary)));
+
+        const decoded = try inner.decodeBodyAlloc(alloc);
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings("body mentions --dup\r\n", decoded);
+    }
+
+    // 10. Destroyed part returns Error.InvalidState
+    {
+        const doc = try doclib.Document.create(alloc, .multipart);
+        defer doc.destroy();
+        const child = try doc.createPart(.leaf);
+        try doc.root.insertChild(0, child);
+        try doc.root.removeChild(0);
+        try std.testing.expectError(Error.InvalidState, prepareForSigning(child, .{}));
+    }
+}
+
+test "serializeForSigning + wrapMultipartSigned preserves byte-identical signed octets across outer header edits and reparse" {
+    const parserlib = @import("parser.zig");
+    const validatelib = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const doc = try doclib.Document.create(alloc, .leaf);
+    defer doc.destroy();
+
+    const payload_mp = try doc.createPart(.multipart);
+    try payload_mp.addHeader("Content-Type", "multipart/mixed");
+
+    const text_part = try doc.createPart(.leaf);
+    try text_part.addHeader("Content-Type", "text/plain; charset=utf-8");
+    try text_part.setBodyDecoded("Hello\nFrom Alice\nTrailing \n", .eight_bit);
+
+    const bin_part = try doc.createPart(.leaf);
+    try bin_part.addHeader("Content-Type", "application/octet-stream");
+    try bin_part.setBodyDecoded("\x00\x01\x02\x03", .binary);
+
+    try payload_mp.insertChild(0, text_part);
+    try payload_mp.insertChild(1, bin_part);
+
+    try prepareForSigning(payload_mp, .{});
+
+    var signed_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer signed_buf.deinit();
+    try serializeForSigning(payload_mp, &signed_buf.writer);
+    const expected_signed = signed_buf.written();
+
+    const fake_sig_der = "\x30\x06\x02\x01\x01\x02\x01\x02";
+    const mp_signed = try wrapMultipartSigned(doc, payload_mp, fake_sig_der, .{
+        .micalg = "sha-256, sha-512",
+    });
+    const old_root = try doc.setRoot(mp_signed);
+    try old_root.destroyDetached();
+
+    try doc.root.addHeader("MIME-Version", "1.0");
+    try doc.root.addHeader("Subject", "Signed message");
+
+    const wire_1 = try doc.toOwnedSlice(alloc, .{});
+    defer alloc.free(wire_1);
+
+    // Mutate outer headers only; signed_part must remain byte-identical.
+    try doc.root.setHeader("Subject", "Forwarded: Signed message");
+    try doc.root.addHeader("X-Received", "mx.example");
+
+    const wire_2 = try doc.toOwnedSlice(alloc, .{});
+    defer alloc.free(wire_2);
+
+    const reparsed = try parserlib.parse(wire_2, .{}, true, alloc);
+    defer reparsed.destroy();
+
+    var diag_count: usize = 0;
+    const countCb = struct {
+        fn cb(ctx: ?*anyopaque, _: doclib.Diagnostic) bool {
+            const cnt: *usize = @ptrCast(@alignCast(ctx.?));
+            cnt.* += 1;
+            return true;
+        }
+    }.cb;
+    const val_res = validatelib.validateDoc(reparsed, countCb, &diag_count);
+    try std.testing.expect(val_res.err == null);
+    try std.testing.expectEqual(@as(usize, 0), diag_count);
+
+    const reparsed_slice = signedBytesSlice(reparsed.root).?;
+    try std.testing.expectEqualStrings(expected_signed, reparsed_slice);
+
+    const reparsed_wire = try signedBytesAlloc(alloc, reparsed.root, .wire);
+    defer alloc.free(reparsed_wire);
+    try std.testing.expectEqualStrings(expected_signed, reparsed_wire);
+
+    const info = inspectPart(reparsed.root);
+    try std.testing.expectEqual(types.SmimeKind.multipart_signed, info.kind);
+    try std.testing.expectEqualStrings("application/pkcs7-signature", info.protocol);
+    try std.testing.expectEqualStrings("sha-256, sha-512", info.micalg_raw);
+    try std.testing.expect(!info.is_legacy_media_type);
+}
+
+test "wrapMultipartSigned never mutates clean parsed signed_part and validates inputs" {
+    const parserlib = @import("parser.zig");
+    const alloc = std.testing.allocator;
+
+    const raw_inner = "Content-Type: text/plain\r\n\r\nUntouched body\r\n";
+    const parsed_doc = try parserlib.parse(raw_inner, .{}, true, alloc);
+    defer parsed_doc.destroy();
+
+    const wrapper_root = try parsed_doc.createPart(.leaf);
+    const detached_signed = try parsed_doc.setRoot(wrapper_root);
+    try std.testing.expect(!detached_signed.dirty);
+    try std.testing.expect(detached_signed.raw_span.valid);
+
+    const mp_signed = try wrapMultipartSigned(parsed_doc, detached_signed, "\x01\x02\x03", .{
+        .micalg = "sha-256",
+        .boundary = "sig-bound-1",
+    });
+    _ = try parsed_doc.setRoot(mp_signed);
+    try wrapper_root.destroyDetached();
+
+    try std.testing.expect(!detached_signed.dirty);
+    try std.testing.expect(detached_signed.raw_span.valid);
+    try std.testing.expectEqualStrings(raw_inner, signedBytesSlice(mp_signed).?);
+
+    // Error cases leave doc/parts untouched
+    const other_doc = try doclib.Document.create(alloc, .leaf);
+    defer other_doc.destroy();
+
+    const err_doc = try doclib.Document.create(alloc, .leaf);
+    defer err_doc.destroy();
+    const ok_part = try err_doc.createPart(.leaf);
+
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, other_doc.root, "sig", .{ .micalg = "sha-256" }));
+    try std.testing.expectError(Error.InvalidState, wrapMultipartSigned(err_doc, err_doc.root, "sig", .{ .micalg = "sha-256" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256, " }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256", .protocol = "application/pkcs7-signature; bad=1" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256", .sig_filename = "bad\"name.p7s" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256", .sig_filename = "bad\nname.p7s" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256", .sig_filename = "bad\x00name.p7s" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256", .boundary = "bad boundary " }));
+
+    try ok_part.destroyDetached();
+    try std.testing.expectError(Error.InvalidState, wrapMultipartSigned(err_doc, ok_part, "sig", .{ .micalg = "sha-256" }));
+}
+
+test "wrapPkcs7Mime emits modern RFC 8551 media types, exact IANA smime-type casing, and defaults" {
+    const parserlib = @import("parser.zig");
+    const validatelib = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const cases = [_]struct {
+        st: types.SmimeType,
+        exp_raw: []const u8,
+        exp_fname: []const u8,
+    }{
+        .{ .st = .enveloped_data, .exp_raw = "enveloped-data", .exp_fname = "smime.p7m" },
+        .{ .st = .signed_data, .exp_raw = "signed-data", .exp_fname = "smime.p7m" },
+        .{ .st = .certs_only, .exp_raw = "certs-only", .exp_fname = "smime.p7c" },
+        .{ .st = .compressed_data, .exp_raw = "compressed-data", .exp_fname = "smime.p7z" },
+        .{ .st = .auth_enveloped_data, .exp_raw = "authEnveloped-data", .exp_fname = "smime.p7m" },
+        .{ .st = .none, .exp_raw = "", .exp_fname = "smime.p7m" },
+    };
+
+    for (cases) |c| {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+
+        const cms_der = "\x30\x80\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x03";
+        const part = try wrapPkcs7Mime(doc, cms_der, .{ .smime_type = c.st });
+        const old = try doc.setRoot(part);
+        try old.destroyDetached();
+        try doc.root.addHeader("MIME-Version", "1.0");
+
+        const wire = try doc.toOwnedSlice(alloc, .{});
+        defer alloc.free(wire);
+
+        const reparsed = try parserlib.parse(wire, .{}, true, alloc);
+        defer reparsed.destroy();
+
+        var diag_count: usize = 0;
+        const countCb = struct {
+            fn cb(ctx: ?*anyopaque, _: doclib.Diagnostic) bool {
+                const cnt: *usize = @ptrCast(@alignCast(ctx.?));
+                cnt.* += 1;
+                return true;
+            }
+        }.cb;
+        const val_res = validatelib.validateDoc(reparsed, countCb, &diag_count);
+        try std.testing.expect(val_res.err == null);
+        try std.testing.expectEqual(@as(usize, 0), diag_count);
+
+        const info = inspectPart(reparsed.root);
+        try std.testing.expectEqual(types.SmimeKind.pkcs7_mime, info.kind);
+        try std.testing.expectEqual(c.st, info.smime_type);
+        try std.testing.expectEqualStrings(c.exp_raw, info.smime_type_raw);
+        try std.testing.expectEqualStrings(c.exp_fname, info.filename);
+        try std.testing.expect(!info.is_legacy_media_type);
+
+        const decoded = try reparsed.root.decodeBodyAlloc(alloc);
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings(cms_der, decoded);
+    }
+
+    // Custom filename and error rejections
+    {
+        const doc = try doclib.Document.create(alloc, .leaf);
+        defer doc.destroy();
+
+        const custom = try wrapPkcs7Mime(doc, "DER", .{ .smime_type = .enveloped_data, .filename = "custom.p7m" });
+        try std.testing.expectEqualStrings("custom.p7m", inspectPart(custom).filename);
+        try custom.destroyDetached();
+
+        try std.testing.expectError(Error.InvalidArgument, wrapPkcs7Mime(doc, "DER", .{ .smime_type = .unknown }));
+        try std.testing.expectError(Error.InvalidArgument, wrapPkcs7Mime(doc, "DER", .{ .smime_type = .signed_data, .filename = "bad\"name.p7m" }));
+        try std.testing.expectError(Error.InvalidArgument, wrapPkcs7Mime(doc, "DER", .{ .smime_type = .signed_data, .filename = "bad\r\n.p7m" }));
+        try std.testing.expectError(Error.InvalidArgument, wrapPkcs7Mime(doc, "DER", .{ .smime_type = .signed_data, .filename = "bad\\name.p7m" }));
+    }
+}
+
+test "wrapMultipartEncrypted composes RFC 1847 multipart/encrypted and validates protocol matching" {
+    const parserlib = @import("parser.zig");
+    const validatelib = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const doc = try doclib.Document.create(alloc, .leaf);
+    defer doc.destroy();
+
+    const ctrl = try doc.createPart(.leaf);
+    try ctrl.addHeader("Content-Type", "application/pgp-encrypted");
+    try ctrl.setBodyDecoded("Version: 1\r\n", .seven_bit);
+
+    const enc = try wrapMultipartEncrypted(doc, ctrl, "\x00\xffCIPHERTEXT", .{
+        .protocol = "application/pgp-encrypted",
+        .boundary = "enc-b1",
+    });
+    const old = try doc.setRoot(enc);
+    try old.destroyDetached();
+    try doc.root.addHeader("MIME-Version", "1.0");
+
+    const wire = try doc.toOwnedSlice(alloc, .{});
+    defer alloc.free(wire);
+
+    const reparsed = try parserlib.parse(wire, .{}, true, alloc);
+    defer reparsed.destroy();
+
+    var diag_count: usize = 0;
+    const countCb = struct {
+        fn cb(ctx: ?*anyopaque, _: doclib.Diagnostic) bool {
+            const cnt: *usize = @ptrCast(@alignCast(ctx.?));
+            cnt.* += 1;
+            return true;
+        }
+    }.cb;
+    const val_res = validatelib.validateDoc(reparsed, countCb, &diag_count);
+    try std.testing.expect(val_res.err == null);
+    try std.testing.expectEqual(@as(usize, 0), diag_count);
+
+    const info = inspectPart(reparsed.root);
+    try std.testing.expectEqual(types.SmimeKind.multipart_encrypted, info.kind);
+    try std.testing.expectEqualStrings("application/pgp-encrypted", info.protocol);
+    try std.testing.expectEqual(@as(?*const doclib.Part, reparsed.root.children.items[0]), info.control_part);
+    try std.testing.expectEqual(@as(?*const doclib.Part, reparsed.root.children.items[1]), info.payload_part);
+
+    const decoded_payload = try info.payload_part.?.decodeBodyAlloc(alloc);
+    defer alloc.free(decoded_payload);
+    try std.testing.expectEqualStrings("\x00\xffCIPHERTEXT", decoded_payload);
+
+    // Error cases
+    const doc2 = try doclib.Document.create(alloc, .leaf);
+    defer doc2.destroy();
+    const mismatch_ctrl = try doc2.createPart(.leaf);
+    try mismatch_ctrl.addHeader("Content-Type", "application/pkcs7-mime");
+
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartEncrypted(doc, mismatch_ctrl, "ct", .{ .protocol = "application/pkcs7-mime" }));
+    try std.testing.expectError(Error.InvalidState, wrapMultipartEncrypted(doc2, doc2.root, "ct", .{ .protocol = "application/pgp-encrypted" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartEncrypted(doc2, mismatch_ctrl, "ct", .{ .protocol = "application/pgp-encrypted" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartEncrypted(doc2, mismatch_ctrl, "ct", .{ .protocol = "application/pkcs7-mime; foo=bar" }));
+    try std.testing.expectError(Error.InvalidArgument, wrapMultipartEncrypted(doc2, mismatch_ctrl, "ct", .{ .protocol = "application/pkcs7-mime", .boundary = "invalid " }));
+    try mismatch_ctrl.destroyDetached();
+    try std.testing.expectError(Error.InvalidState, wrapMultipartEncrypted(doc2, mismatch_ctrl, "ct", .{ .protocol = "application/pkcs7-mime" }));
 }
