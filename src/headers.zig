@@ -278,7 +278,32 @@ pub const Header = struct {
         };
     }
 
-    fn hasMediaType(value: []const u8, expected_typ: []const u8, expected_sub: []const u8) bool {
+    /// Parse an exact `type "/" subtype` value with no trailing parameters or junk (RFC 1847 protocol).
+    pub fn parseExactMediaType(value: []const u8) ?MediaType {
+        const trimmed = std.mem.trim(u8, value, " \t");
+        const mt = parseMediaType(trimmed) orelse return null;
+        if (mt.typ.len + 1 + mt.sub.len != trimmed.len or trimmed[mt.typ.len] != '/') {
+            return null;
+        }
+        return mt;
+    }
+
+    /// Validate an RFC 1847 Section 2.1 `micalg` value: a non-empty comma-separated list of MIME tokens.
+    pub fn isValidMicalgList(value: []const u8) bool {
+        if (value.len == 0) {
+            return false;
+        }
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |raw_part| {
+            const tok = singleToken(raw_part) orelse return false;
+            if (tok.len == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn hasMediaType(value: []const u8, expected_typ: []const u8, expected_sub: []const u8) bool {
         const mt = parseMediaType(value) orelse return false;
         return std.ascii.eqlIgnoreCase(mt.typ, expected_typ) and std.ascii.eqlIgnoreCase(mt.sub, expected_sub);
     }
@@ -983,4 +1008,30 @@ test "Header S/MIME media types, Content-Disposition, extractParamValue, and ext
     try std.testing.expect(!Header.hasFileExtensionIgnoreCase("", ".p7m"));
     try std.testing.expect(!Header.hasFileExtensionIgnoreCase("smime.p7m", ""));
     try std.testing.expect(!Header.hasFileExtensionIgnoreCase("smime.txt", ".p7m"));
+}
+
+test "Header.hasMediaType, parseExactMediaType, and isValidMicalgList" {
+    try std.testing.expect(Header.hasMediaType("TEXT/PLAIN; charset=utf-8", "text", "plain"));
+    try std.testing.expect(!Header.hasMediaType("text/html", "text", "plain"));
+    try std.testing.expect(!Header.hasMediaType("invalid", "text", "plain"));
+
+    const exact = Header.parseExactMediaType("application/pkcs7-signature").?;
+    try std.testing.expectEqualStrings("application", exact.typ);
+    try std.testing.expectEqualStrings("pkcs7-signature", exact.sub);
+
+    const padded = Header.parseExactMediaType("  application/pkcs7-signature \t ").?;
+    try std.testing.expectEqualStrings("application", padded.typ);
+    try std.testing.expectEqualStrings("pkcs7-signature", padded.sub);
+
+    try std.testing.expect(Header.parseExactMediaType("application/pkcs7-signature; foo=bar") == null);
+    try std.testing.expect(Header.parseExactMediaType("") == null);
+    try std.testing.expect(Header.parseExactMediaType("application/") == null);
+    try std.testing.expect(Header.parseExactMediaType("application/pkcs7-signature extra") == null);
+
+    try std.testing.expect(Header.isValidMicalgList("sha-256"));
+    try std.testing.expect(Header.isValidMicalgList("sha-256, sha-512"));
+    try std.testing.expect(!Header.isValidMicalgList(""));
+    try std.testing.expect(!Header.isValidMicalgList("sha-256, "));
+    try std.testing.expect(!Header.isValidMicalgList(", sha-256"));
+    try std.testing.expect(!Header.isValidMicalgList("sha 256"));
 }

@@ -393,7 +393,7 @@ const Validator = struct {
                     if (headerlib.Header.findParam(ct.value, "micalg")) |micalg_param| {
                         var micalg_buf: [256]u8 = undefined;
                         const micalg_val = headerlib.Header.unescapeParamBuf(micalg_param, &micalg_buf);
-                        if (micalg_param.unterminated_quote or micalg_val == null or !isValidMicalgList(micalg_val.?)) {
+                        if (micalg_param.unterminated_quote or micalg_val == null or !headerlib.Header.isValidMicalgList(micalg_val.?)) {
                             self.emit(
                                 .invalid_security_param,
                                 .err,
@@ -420,7 +420,7 @@ const Validator = struct {
                     if (part.children.items.len == 2) {
                         if (protocol_mt) |expected_mt| {
                             const child1 = part.children.items[1];
-                            if (!partMatchesMediaType(child1, expected_mt.typ, expected_mt.sub)) {
+                            if (!child1.matchesMediaType(expected_mt.typ, expected_mt.sub)) {
                                 self.emit(
                                     .security_protocol_mismatch,
                                     .err,
@@ -441,7 +441,7 @@ const Validator = struct {
                     if (part.children.items.len == 2) {
                         if (protocol_mt) |expected_mt| {
                             const child0 = part.children.items[0];
-                            if (!partMatchesMediaType(child0, expected_mt.typ, expected_mt.sub)) {
+                            if (!child0.matchesMediaType(expected_mt.typ, expected_mt.sub)) {
                                 self.emit(
                                     .security_protocol_mismatch,
                                     .err,
@@ -454,7 +454,7 @@ const Validator = struct {
                         }
 
                         const child1 = part.children.items[1];
-                        if (!partMatchesMediaType(child1, "application", "octet-stream")) {
+                        if (!child1.matchesMediaType("application", "octet-stream")) {
                             self.emit(
                                 .security_protocol_mismatch,
                                 .err,
@@ -601,7 +601,7 @@ const Validator = struct {
             );
             return null;
         };
-        if (parseExactMediaType(val)) |mt| {
+        if (headerlib.Header.parseExactMediaType(val)) |mt| {
             return mt;
         }
         self.emit(
@@ -914,37 +914,6 @@ fn getContentId(part: *const doclib.Part) ?[]const u8 {
     const idx = part.findHeader("Content-ID", 0) orelse return null;
     const trimmed = std.mem.trim(u8, part.headers.items[idx].value, " \t\r\n");
     return if (trimmed.len == 0) null else trimmed;
-}
-
-/// Parse an exact `type "/" subtype` value with no trailing parameters or junk (RFC 1847 protocol).
-fn parseExactMediaType(value: []const u8) ?headerlib.Header.MediaType {
-    const trimmed = std.mem.trim(u8, value, " \t");
-    const mt = headerlib.Header.parseMediaType(trimmed) orelse return null;
-    if (mt.typ.len + 1 + mt.sub.len != trimmed.len or trimmed[mt.typ.len] != '/') {
-        return null;
-    }
-    return mt;
-}
-
-fn partMatchesMediaType(part: *const doclib.Part, expected_typ: []const u8, expected_sub: []const u8) bool {
-    const ct_idx = part.findHeader("Content-Type", 0) orelse return false;
-    const mt = headerlib.Header.parseMediaType(part.headers.items[ct_idx].value) orelse return false;
-    return std.ascii.eqlIgnoreCase(mt.typ, expected_typ) and std.ascii.eqlIgnoreCase(mt.sub, expected_sub);
-}
-
-/// Validate an RFC 1847 Section 2.1 `micalg` value: a non-empty comma-separated list of MIME tokens.
-fn isValidMicalgList(value: []const u8) bool {
-    if (value.len == 0) {
-        return false;
-    }
-    var it = std.mem.splitScalar(u8, value, ',');
-    while (it.next()) |raw_part| {
-        const tok = headerlib.Header.singleToken(raw_part) orelse return false;
-        if (tok.len == 0) {
-            return false;
-        }
-    }
-    return true;
 }
 
 test "validateDoc reports warnings and errors without mutating doc and supports early stop" {

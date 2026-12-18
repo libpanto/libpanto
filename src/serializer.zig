@@ -575,23 +575,14 @@ pub const Serializer = struct {
     }
 
     fn isTextLeafForEolNorm(part: *const doclib.Part) bool {
-        if (part.kind != .leaf) {
+        if (!part.isEffectiveTextLeaf()) {
             return false;
         }
         const cte = part.cte();
-        if (cte != .seven_bit and cte != .eight_bit) {
-            return false;
-        }
-        if (part.findHeader("Content-Type", 0)) |ct_idx| {
-            return headerslib.Header.isTextMediaType(part.headers.items[ct_idx].value);
-        }
-        if (part.parent) |p| {
-            return !p.isMultipartDigest();
-        }
-        return true;
+        return cte == .seven_bit or cte == .eight_bit;
     }
 
-    fn writeNormalizedEol(bytes: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
+    pub fn writeNormalizedEol(bytes: []const u8, eol: []const u8, w: *std.Io.Writer) Error!void {
         const want_crlf = std.mem.eql(u8, eol, "\r\n");
         var start: usize = 0;
         var i: usize = 0;
