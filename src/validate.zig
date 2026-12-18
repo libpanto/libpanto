@@ -68,6 +68,7 @@ const Validator = struct {
     ctx: ?*anyopaque,
     stopped: bool = false,
     in_signed_subtree: bool = false,
+    is_signed_payload_root: bool = false,
     first_error: ?Error = null,
     first_error_msg: []const u8 = "",
 
@@ -119,6 +120,10 @@ const Validator = struct {
             );
             return;
         }
+
+        const is_signed_root = self.is_signed_payload_root;
+        self.is_signed_payload_root = false;
+        const is_payload_root = (part.parent == null) or is_signed_root;
 
         // Validate headers
         var ct_count: usize = 0;
@@ -216,6 +221,8 @@ const Validator = struct {
                 null,
             );
         }
+
+        self.validatePartSecurity(part, is_signed_root, is_payload_root);
 
         switch (part.kind) {
             .leaf => self.validateLeafBody(part, cte),
@@ -361,43 +368,32 @@ const Validator = struct {
                 if (is_signed) {
                     // RFC 1847 Section 2.1: protocol and micalg are required on multipart/signed.
                     // Note: boundary= is not required here when part.boundary is already set or auto-generated.
-                    var protocol_mt: ?headerlib.Header.MediaType = null;
-                    if (headerlib.Header.findParam(ct.value, "protocol")) |protocol_param| {
-                        if (!protocol_param.quoted or protocol_param.unterminated_quote) {
+                    var protocol_buf: [256]u8 = undefined;
+                    const protocol_mt = self.validateProtocolParam(part, ct, "multipart/signed", &protocol_buf);
+
+                    const is_smime_sig = if (protocol_mt) |mt|
+                        std.ascii.eqlIgnoreCase(mt.typ, "application") and
+                            (std.ascii.eqlIgnoreCase(mt.sub, "pkcs7-signature") or std.ascii.eqlIgnoreCase(mt.sub, "x-pkcs7-signature"))
+                    else
+                        false;
+
+                    if (protocol_mt) |mt| {
+                        if (std.ascii.eqlIgnoreCase(mt.typ, "application") and std.ascii.eqlIgnoreCase(mt.sub, "x-pkcs7-signature")) {
                             self.emit(
-                                .invalid_security_param,
-                                .err,
+                                .legacy_smime_media_type,
+                                .warning,
                                 ct.span,
-                                "multipart/signed protocol parameter must be a quoted type/subtype (RFC 1847)",
+                                "multipart/signed uses legacy application/x-pkcs7-signature protocol (RFC 8551)",
                                 part,
                                 null,
                             );
                         }
-                        if (parseExactMediaType(protocol_param.value)) |mt| {
-                            protocol_mt = mt;
-                        } else {
-                            self.emit(
-                                .invalid_security_param,
-                                .err,
-                                ct.span,
-                                "multipart/signed protocol parameter must be a valid type/subtype (RFC 1847)",
-                                part,
-                                null,
-                            );
-                        }
-                    } else {
-                        self.emit(
-                            .missing_security_param,
-                            .err,
-                            ct.span,
-                            "multipart/signed missing required protocol parameter (RFC 1847)",
-                            part,
-                            null,
-                        );
                     }
 
                     if (headerlib.Header.findParam(ct.value, "micalg")) |micalg_param| {
-                        if (micalg_param.unterminated_quote or !isValidMicalgList(micalg_param.value)) {
+                        var micalg_buf: [256]u8 = undefined;
+                        const micalg_val = unescapeParamToBuf(micalg_param, &micalg_buf);
+                        if (micalg_param.unterminated_quote or micalg_val == null or !isValidMicalgList(micalg_val.?)) {
                             self.emit(
                                 .invalid_security_param,
                                 .err,
@@ -406,6 +402,8 @@ const Validator = struct {
                                 part,
                                 null,
                             );
+                        } else if (is_smime_sig) {
+                            self.validateSmimeMicalgTokens(part, ct, micalg_val.?);
                         }
                     } else {
                         self.emit(
@@ -436,40 +434,8 @@ const Validator = struct {
                     }
                 } else if (is_encrypted) {
                     // RFC 1847 Section 2.2: protocol is required on multipart/encrypted.
-                    var protocol_mt: ?headerlib.Header.MediaType = null;
-                    if (headerlib.Header.findParam(ct.value, "protocol")) |protocol_param| {
-                        if (!protocol_param.quoted or protocol_param.unterminated_quote) {
-                            self.emit(
-                                .invalid_security_param,
-                                .err,
-                                ct.span,
-                                "multipart/encrypted protocol parameter must be a quoted type/subtype (RFC 1847)",
-                                part,
-                                null,
-                            );
-                        }
-                        if (parseExactMediaType(protocol_param.value)) |mt| {
-                            protocol_mt = mt;
-                        } else {
-                            self.emit(
-                                .invalid_security_param,
-                                .err,
-                                ct.span,
-                                "multipart/encrypted protocol parameter must be a valid type/subtype (RFC 1847)",
-                                part,
-                                null,
-                            );
-                        }
-                    } else {
-                        self.emit(
-                            .missing_security_param,
-                            .err,
-                            ct.span,
-                            "multipart/encrypted missing required protocol parameter (RFC 1847)",
-                            part,
-                            null,
-                        );
-                    }
+                    var protocol_buf: [256]u8 = undefined;
+                    const protocol_mt = self.validateProtocolParam(part, ct, "multipart/encrypted", &protocol_buf);
 
                     // RFC 1847 Section 2.2: first part must match protocol; second part must be application/octet-stream.
                     if (part.children.items.len == 2) {
@@ -581,14 +547,390 @@ const Validator = struct {
                 return;
             }
             const prev_signed = self.in_signed_subtree;
+            const prev_signed_root = self.is_signed_payload_root;
             if (is_signed and idx == 0) {
                 self.in_signed_subtree = true;
+                self.is_signed_payload_root = true;
+            } else {
+                self.is_signed_payload_root = false;
             }
             self.validatePart(child);
             self.in_signed_subtree = prev_signed;
+            self.is_signed_payload_root = prev_signed_root;
+        }
+    }
+
+    fn validateProtocolParam(
+        self: *Validator,
+        part: *const doclib.Part,
+        ct: headerlib.Header,
+        comptime label: []const u8,
+        buf: *[256]u8,
+    ) ?headerlib.Header.MediaType {
+        const protocol_param = headerlib.Header.findParam(ct.value, "protocol") orelse {
+            self.emit(
+                .missing_security_param,
+                .err,
+                ct.span,
+                label ++ " missing required protocol parameter (RFC 1847)",
+                part,
+                null,
+            );
+            return null;
+        };
+
+        if (!protocol_param.quoted or protocol_param.unterminated_quote) {
+            self.emit(
+                .invalid_security_param,
+                .err,
+                ct.span,
+                label ++ " protocol parameter must be a quoted type/subtype (RFC 1847)",
+                part,
+                null,
+            );
+        }
+
+        const val = unescapeParamToBuf(protocol_param, buf) orelse {
+            self.emit(
+                .invalid_security_param,
+                .err,
+                ct.span,
+                label ++ " protocol parameter must be a valid type/subtype (RFC 1847)",
+                part,
+                null,
+            );
+            return null;
+        };
+        if (parseExactMediaType(val)) |mt| {
+            return mt;
+        }
+        self.emit(
+            .invalid_security_param,
+            .err,
+            ct.span,
+            label ++ " protocol parameter must be a valid type/subtype (RFC 1847)",
+            part,
+            null,
+        );
+        return null;
+    }
+
+    fn validateSmimeMicalgTokens(
+        self: *Validator,
+        part: *const doclib.Part,
+        ct: headerlib.Header,
+        value: []const u8,
+    ) void {
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |raw_part| {
+            if (self.stopped) {
+                return;
+            }
+            const tok = headerlib.Header.singleToken(raw_part) orelse continue;
+            if (isModernSmimeMicalg(tok)) {
+                continue;
+            }
+            if (isHistoricalSmimeMicalg(tok)) {
+                self.emit(
+                    .unknown_micalg,
+                    .warning,
+                    ct.span,
+                    "multipart/signed uses historical or deprecated S/MIME micalg token (RFC 8551)",
+                    part,
+                    null,
+                );
+            } else {
+                self.emit(
+                    .unknown_micalg,
+                    .warning,
+                    ct.span,
+                    "multipart/signed uses unrecognized S/MIME micalg token (RFC 8551)",
+                    part,
+                    null,
+                );
+            }
+        }
+    }
+
+    fn validatePartSecurity(
+        self: *Validator,
+        part: *const doclib.Part,
+        is_signed_root: bool,
+        is_payload_root: bool,
+    ) void {
+        var has_hp_cipher = false;
+
+        if (part.findHeader("Content-Type", 0)) |ct_idx| {
+            const ct = part.headers.items[ct_idx];
+
+            // RFC 1847 hardening: lenient parsing falls back to .leaf when boundary= is missing/invalid.
+            if (part.kind == .leaf and (headerlib.Header.isMultipartSigned(ct.value) or headerlib.Header.isMultipartEncrypted(ct.value))) {
+                self.emit(
+                    .missing_security_param,
+                    .err,
+                    ct.span,
+                    "multipart/signed or multipart/encrypted missing valid boundary parameter (RFC 1847)",
+                    part,
+                    null,
+                );
+                self.emit(
+                    .invalid_part_count,
+                    .err,
+                    part.header_span,
+                    "multipart/signed and multipart/encrypted must contain exactly 2 body parts (RFC 1847)",
+                    part,
+                    null,
+                );
+            }
+
+            // RFC 8551 legacy media types
+            if (headerlib.Header.isLegacyPkcs7Mime(ct.value) or headerlib.Header.isLegacyPkcs7Signature(ct.value)) {
+                self.emit(
+                    .legacy_smime_media_type,
+                    .warning,
+                    ct.span,
+                    "legacy application/x-pkcs7-* media type is deprecated (RFC 8551)",
+                    part,
+                    null,
+                );
+            }
+
+            // RFC 8551 / RFC 7114 smime-type parameter on application/pkcs7-mime
+            if (headerlib.Header.isAnyPkcs7Mime(ct.value)) {
+                if (headerlib.Header.findParam(ct.value, "smime-type")) |st_param| {
+                    var st_buf: [256]u8 = undefined;
+                    const st_val = unescapeParamToBuf(st_param, &st_buf);
+                    if (st_param.unterminated_quote or st_val == null or st_val.?.len == 0) {
+                        self.emit(
+                            .invalid_security_param,
+                            .err,
+                            ct.span,
+                            "application/pkcs7-mime smime-type parameter has invalid syntax (RFC 8551)",
+                            part,
+                            null,
+                        );
+                    } else if (!isValidSmimeTypeValue(st_val.?)) {
+                        self.emit(
+                            .invalid_smime_type,
+                            .warning,
+                            ct.span,
+                            "unrecognized application/pkcs7-mime smime-type parameter value (RFC 8551 / RFC 7114)",
+                            part,
+                            null,
+                        );
+                    }
+                }
+            }
+
+            // RFC 9788 Section 2.1.1 / 4.1: hp parameter
+            if (headerlib.Header.findParam(ct.value, "hp")) |hp_param| {
+                var hp_buf: [256]u8 = undefined;
+                const hp_val = unescapeParamToBuf(hp_param, &hp_buf);
+                if (hp_param.unterminated_quote or hp_val == null) {
+                    self.emit(
+                        .invalid_hp_param,
+                        .warning,
+                        ct.span,
+                        "invalid Content-Type hp parameter syntax (RFC 9788)",
+                        part,
+                        null,
+                    );
+                } else {
+                    const val = hp_val.?;
+                    const is_clear = std.mem.eql(u8, val, "clear");
+                    const is_cipher = std.mem.eql(u8, val, "cipher");
+                    if (!is_clear and !is_cipher) {
+                        self.emit(
+                            .invalid_hp_param,
+                            .warning,
+                            ct.span,
+                            "Content-Type hp parameter must be \"clear\" or \"cipher\" (RFC 9788)",
+                            part,
+                            null,
+                        );
+                    } else if (!is_payload_root) {
+                        self.emit(
+                            .invalid_hp_param,
+                            .warning,
+                            ct.span,
+                            "hp parameter only valid on cryptographic payload root (RFC 9788)",
+                            part,
+                            null,
+                        );
+                    } else if (is_signed_root and is_cipher) {
+                        self.emit(
+                            .invalid_hp_param,
+                            .warning,
+                            ct.span,
+                            "hp=\"cipher\" invalid on unencrypted multipart/signed payload (RFC 9788)",
+                            part,
+                            null,
+                        );
+                    } else if (is_cipher) {
+                        has_hp_cipher = true;
+                    }
+                }
+            }
+
+            // RFC 9788 Section 2.1.2 / 4.5.3.1: hp-legacy-display parameter
+            if (headerlib.Header.findParam(ct.value, "hp-legacy-display")) |ld_param| {
+                var ld_buf: [256]u8 = undefined;
+                const ld_val = unescapeParamToBuf(ld_param, &ld_buf);
+                const valid_val = !ld_param.unterminated_quote and ld_val != null and std.mem.eql(u8, ld_val.?, "1");
+                const valid_part = part.kind == .leaf and (headerlib.Header.isTextPlain(ct.value) or headerlib.Header.isTextHtml(ct.value));
+                if (!valid_val or !valid_part) {
+                    self.emit(
+                        .invalid_hp_param,
+                        .warning,
+                        ct.span,
+                        "hp-legacy-display=\"1\" is only valid on text/plain or text/html leaf parts (RFC 9788)",
+                        part,
+                        null,
+                    );
+                }
+            }
+        }
+
+        // RFC 9788 Section 2.2: HP-Outer header fields
+        for (part.headers.items) |h| {
+            if (self.stopped) {
+                return;
+            }
+            if (!headerlib.Header.eqlIgnoreCase(h.name, "HP-Outer")) {
+                continue;
+            }
+            if (!isValidHpOuterValue(h.value)) {
+                self.emit(
+                    .malformed_hp_outer,
+                    .warning,
+                    h.span,
+                    "HP-Outer header violates RFC 9788 Section 2.2.1 syntax",
+                    part,
+                    null,
+                );
+            } else if (!is_payload_root or is_signed_root or !has_hp_cipher) {
+                self.emit(
+                    .malformed_hp_outer,
+                    .warning,
+                    h.span,
+                    "HP-Outer header only valid on encrypted cryptographic payload root with hp=\"cipher\" (RFC 9788)",
+                    part,
+                    null,
+                );
+            }
         }
     }
 };
+
+fn unescapeParamToBuf(param: headerlib.Header.ParamMatch, buf: *[256]u8) ?[]const u8 {
+    if (!(param.quoted and param.has_escaped_chars)) {
+        return param.value;
+    }
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < param.value.len) {
+        if (len >= buf.len) {
+            return null;
+        }
+        if (param.value[i] == '\\' and i + 1 < param.value.len) {
+            buf[len] = param.value[i + 1];
+            i += 2;
+        } else {
+            buf[len] = param.value[i];
+            i += 1;
+        }
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+fn isValidSmimeTypeValue(val: []const u8) bool {
+    const registered = [_][]const u8{
+        "enveloped-data",
+        "signed-data",
+        "certs-only",
+        "compressed-data",
+        "authEnveloped-data",
+        "signed-receipt",
+        "CMC-Request",
+        "CMC-Response",
+        "enveloped-x400",
+        "signed-x400",
+        "server-generated-key",
+    };
+    for (registered) |item| {
+        if (std.mem.eql(u8, val, item)) {
+            return true;
+        }
+    }
+    if (std.mem.startsWith(u8, val, "OID.")) {
+        const oid = val["OID.".len..];
+        if (oid.len == 0 or oid[0] == '.' or oid[oid.len - 1] == '.') {
+            return false;
+        }
+        var prev_dot = false;
+        for (oid) |c| {
+            if (c == '.') {
+                if (prev_dot) return false;
+                prev_dot = true;
+            } else if (c >= '0' and c <= '9') {
+                prev_dot = false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn isModernSmimeMicalg(tok: []const u8) bool {
+    const modern = [_][]const u8{
+        "sha-224",
+        "sha-256",
+        "sha-384",
+        "sha-512",
+        "shake-128",
+        "shake-256",
+        "shake128",
+        "shake256",
+        "unknown",
+    };
+    for (modern) |item| {
+        if (std.ascii.eqlIgnoreCase(tok, item)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isHistoricalSmimeMicalg(tok: []const u8) bool {
+    const historical = [_][]const u8{
+        "md5",
+        "sha-1",
+        "sha1",
+        "rsa-md5",
+        "rsa-sha1",
+    };
+    for (historical) |item| {
+        if (std.ascii.eqlIgnoreCase(tok, item)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Validates RFC 9788 Section 2.2.1 `hp-outer` body: `[FWS] field-name ": " hp-outer-value`.
+fn isValidHpOuterValue(value: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, value, " \t");
+    const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return false;
+    if (colon == 0 or colon + 1 >= trimmed.len or trimmed[colon + 1] != ' ') {
+        return false;
+    }
+    headerlib.Header.validateName(trimmed[0..colon]) catch return false;
+    headerlib.Header.validateValue(trimmed[colon + 2 ..]) catch return false;
+    return true;
+}
 
 fn getContentId(part: *const doclib.Part) ?[]const u8 {
     const idx = part.findHeader("Content-ID", 0) orelse return null;
@@ -1333,4 +1675,313 @@ test "validateDoc warns on 8bit or binary CTE inside multipart/signed child 0 su
     try std.testing.expect(res.err == null);
     try std.testing.expectEqual(@as(usize, 2), cap.unsafe_count);
     try std.testing.expectEqual(types.DiagSeverity.warning, cap.last_severity);
+}
+
+test "validateDoc hardens RFC 1847 missing-boundary security multipart and escaped protocol" {
+    const parserlib = @import("parser.zig");
+
+    const DiagCollector = struct {
+        codes: [16]types.DiagCode = undefined,
+        severities: [16]types.DiagSeverity = undefined,
+        len: usize = 0,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.len < self.codes.len) {
+                self.codes[self.len] = diag.code;
+                self.severities[self.len] = diag.severity;
+                self.len += 1;
+            }
+            return true;
+        }
+
+        fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
+            for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
+                if (c == code and s == sev) return true;
+            }
+            return false;
+        }
+    };
+
+    // 1. Leniently parsed multipart/signed missing boundary falls back to .leaf;
+    // validateDoc must fail with missing_security_param and invalid_part_count.
+    const no_boundary =
+        "MIME-Version: 1.0\r\n" ++
+        "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256\r\n" ++
+        "\r\n" ++
+        "smuggled body";
+    const doc_nb = try parserlib.parse(no_boundary, .{ .mode = .lenient }, true, std.testing.allocator);
+    defer doc_nb.destroy();
+    try std.testing.expectEqual(types.PartKind.leaf, doc_nb.root.kind);
+
+    var col_nb = DiagCollector{};
+    const res_nb = validateDoc(doc_nb, &DiagCollector.cb, &col_nb);
+    try std.testing.expectEqual(@as(?Error, Error.InvalidSyntax), res_nb.err);
+    try std.testing.expect(col_nb.has(.missing_security_param, .err));
+    try std.testing.expect(col_nb.has(.invalid_part_count, .err));
+
+    // 2. Quoted-pair escaped protocol="application\/pkcs7-signature" is unescaped and accepted.
+    const doc_esc = try doclib.Document.create(std.testing.allocator, .multipart);
+    defer doc_esc.destroy();
+    try doc_esc.root.addHeader("MIME-Version", "1.0");
+    try doc_esc.root.addHeader("Content-Type", "multipart/signed; boundary=\"b1\"; protocol=\"application\\/pkcs7-signature\"; micalg=sha-256");
+    try doc_esc.root.setBoundary("b1");
+
+    const c0 = try doc_esc.createPart(.leaf);
+    try c0.addHeader("Content-Type", "text/plain");
+    try c0.setBodyRaw("hello", .seven_bit);
+    try doc_esc.root.insertChild(0, c0);
+
+    const c1 = try doc_esc.createPart(.leaf);
+    try c1.addHeader("Content-Type", "application/pkcs7-signature");
+    try c1.setBodyRaw("sig", .seven_bit);
+    try doc_esc.root.insertChild(1, c1);
+
+    var col_esc = DiagCollector{};
+    const res_esc = validateDoc(doc_esc, &DiagCollector.cb, &col_esc);
+    try std.testing.expect(res_esc.err == null);
+    try std.testing.expectEqual(@as(usize, 0), col_esc.len);
+}
+
+test "validateDoc validates RFC 8551 pkcs7 media types, smime-type, and S/MIME micalg" {
+    const DiagCollector = struct {
+        codes: [16]types.DiagCode = undefined,
+        severities: [16]types.DiagSeverity = undefined,
+        len: usize = 0,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.len < self.codes.len) {
+                self.codes[self.len] = diag.code;
+                self.severities[self.len] = diag.severity;
+                self.len += 1;
+            }
+            return true;
+        }
+
+        fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
+            for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
+                if (c == code and s == sev) return true;
+            }
+            return false;
+        }
+    };
+
+    // 1. application/pkcs7-mime + smime-type cases
+    const pkcs7_cases = [_]struct {
+        ct: []const u8,
+        expect_err: ?Error,
+        expect_code: ?types.DiagCode,
+        expect_sev: types.DiagSeverity,
+    }{
+        .{ .ct = "application/pkcs7-mime", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=enveloped-data", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=signed-data", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=certs-only", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=compressed-data", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=\"authEnveloped-data\"", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=signed-receipt", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=\"OID.1.2.840.113549.1.7.2\"", .expect_err = null, .expect_code = null, .expect_sev = .info },
+        .{ .ct = "application/pkcs7-mime; smime-type=authenveloped-data", .expect_err = null, .expect_code = .invalid_smime_type, .expect_sev = .warning },
+        .{ .ct = "application/pkcs7-mime; smime-type=bogus", .expect_err = null, .expect_code = .invalid_smime_type, .expect_sev = .warning },
+        .{ .ct = "application/pkcs7-mime; smime-type=\"OID.1..2\"", .expect_err = null, .expect_code = .invalid_smime_type, .expect_sev = .warning },
+        .{ .ct = "application/pkcs7-mime; smime-type=\"\"", .expect_err = Error.InvalidSyntax, .expect_code = .invalid_security_param, .expect_sev = .err },
+        .{ .ct = "application/pkcs7-mime; smime-type=\"signed-data", .expect_err = Error.InvalidSyntax, .expect_code = .invalid_security_param, .expect_sev = .err },
+        .{ .ct = "application/x-pkcs7-mime; smime-type=enveloped-data", .expect_err = null, .expect_code = .legacy_smime_media_type, .expect_sev = .warning },
+        .{ .ct = "application/x-pkcs7-signature; name=smime.p7s", .expect_err = null, .expect_code = .legacy_smime_media_type, .expect_sev = .warning },
+    };
+
+    for (pkcs7_cases) |tc| {
+        const doc = try doclib.Document.create(std.testing.allocator, .leaf);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", tc.ct);
+        try doc.root.setBodyRaw("YWJj", .base64);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        try std.testing.expectEqual(tc.expect_err, res.err);
+        if (tc.expect_code) |code| {
+            try std.testing.expect(col.has(code, tc.expect_sev));
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), col.len);
+        }
+    }
+
+    // 2. multipart/signed S/MIME micalg, legacy protocol, and non-S/MIME PGP/MIME pass-through
+    const signed_cases = [_]struct {
+        protocol: []const u8,
+        micalg: []const u8,
+        expect_code: ?types.DiagCode,
+    }{
+        .{ .protocol = "application/pkcs7-signature", .micalg = "sha-224", .expect_code = null },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "sha-256", .expect_code = null },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "sha-384,sha-512", .expect_code = null },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "shake-128,shake-256,shake128,shake256,unknown", .expect_code = null },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "md5", .expect_code = .unknown_micalg },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "sha-1", .expect_code = .unknown_micalg },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "sha1", .expect_code = .unknown_micalg },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "rsa-md5", .expect_code = .unknown_micalg },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "rsa-sha1", .expect_code = .unknown_micalg },
+        .{ .protocol = "application/pkcs7-signature", .micalg = "foo-hash", .expect_code = .unknown_micalg },
+        .{ .protocol = "application/x-pkcs7-signature", .micalg = "sha-256", .expect_code = .legacy_smime_media_type },
+        .{ .protocol = "application/pgp-signature", .micalg = "pgp-sha256", .expect_code = null },
+    };
+
+    for (signed_cases) |tc| {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        const ct = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "multipart/signed; boundary=\"b1\"; protocol=\"{s}\"; micalg=\"{s}\"",
+            .{ tc.protocol, tc.micalg },
+        );
+        defer std.testing.allocator.free(ct);
+        try doc.root.addHeader("Content-Type", ct);
+        try doc.root.setBoundary("b1");
+
+        const c0 = try doc.createPart(.leaf);
+        try c0.addHeader("Content-Type", "text/plain");
+        try c0.setBodyRaw("hello", .seven_bit);
+        try doc.root.insertChild(0, c0);
+
+        const c1 = try doc.createPart(.leaf);
+        try c1.addHeader("Content-Type", tc.protocol);
+        try c1.setBodyRaw("YWJj", .base64);
+        try doc.root.insertChild(1, c1);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        try std.testing.expect(res.err == null);
+        if (tc.expect_code) |code| {
+            try std.testing.expect(col.has(code, .warning));
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), col.len);
+        }
+    }
+}
+
+test "validateDoc validates RFC 9788 hp, hp-legacy-display, and HP-Outer" {
+    const DiagCollector = struct {
+        codes: [16]types.DiagCode = undefined,
+        severities: [16]types.DiagSeverity = undefined,
+        len: usize = 0,
+
+        fn cb(ctx: ?*anyopaque, diag: doclib.Diagnostic) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.len < self.codes.len) {
+                self.codes[self.len] = diag.code;
+                self.severities[self.len] = diag.severity;
+                self.len += 1;
+            }
+            return true;
+        }
+
+        fn has(self: *const @This(), code: types.DiagCode, sev: types.DiagSeverity) bool {
+            for (self.codes[0..self.len], self.severities[0..self.len]) |c, s| {
+                if (c == code and s == sev) return true;
+            }
+            return false;
+        }
+    };
+
+    // 1. Valid standalone decrypted payload (hp="cipher", HP-Outer, and text/plain hp-legacy-display="1")
+    {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"b1\"; hp=\"cipher\"");
+        try doc.root.addHeader("HP-Outer", "Subject: [...]");
+        try doc.root.setBoundary("b1");
+
+        const body = try doc.createPart(.leaf);
+        try body.addHeader("Content-Type", "text/plain; hp-legacy-display=\"1\"");
+        try body.setBodyRaw("Subject: Real\r\n\r\nhello", .seven_bit);
+        try doc.root.insertChild(0, body);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        try std.testing.expect(res.err == null);
+        try std.testing.expectEqual(@as(usize, 0), col.len);
+    }
+
+    // 2. Valid clear-signed multipart/signed with Child 0 hp="clear"
+    {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256");
+        try doc.root.setBoundary("b1");
+
+        const c0 = try doc.createPart(.leaf);
+        try c0.addHeader("Content-Type", "text/plain; hp=\"clear\"");
+        try c0.setBodyRaw("hello", .seven_bit);
+        try doc.root.insertChild(0, c0);
+
+        const c1 = try doc.createPart(.leaf);
+        try c1.addHeader("Content-Type", "application/pkcs7-signature");
+        try c1.setBodyRaw("YWJj", .base64);
+        try doc.root.insertChild(1, c1);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        try std.testing.expect(res.err == null);
+        try std.testing.expectEqual(@as(usize, 0), col.len);
+    }
+
+    // 3. Invalid hp value, unterminated hp, invalid hp-legacy-display value/media type, malformed HP-Outer
+    {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", "multipart/mixed; boundary=\"b1\"; hp=\"outer\"; hp-legacy-display=\"1\"");
+        try doc.root.addHeader("HP-Outer", "BadNameNoColon");
+        try doc.root.addHeader("HP-Outer", "Subject:no-space");
+        try doc.root.addHeader("HP-Outer", "Bad Name: val");
+        try doc.root.setBoundary("b1");
+
+        const child_hp = try doc.createPart(.leaf);
+        try child_hp.addHeader("Content-Type", "text/plain; hp=\"clear\"; hp-legacy-display=\"2\"");
+        try child_hp.addHeader("HP-Outer", "Subject: [...]");
+        try child_hp.setBodyRaw("hi", .seven_bit);
+        try doc.root.insertChild(0, child_hp);
+
+        const child_pdf = try doc.createPart(.leaf);
+        try child_pdf.addHeader("Content-Type", "application/pdf; hp-legacy-display=\"1\"");
+        try child_pdf.setBodyRaw("YWJj", .base64);
+        try doc.root.insertChild(1, child_pdf);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        try std.testing.expect(res.err == null);
+        try std.testing.expect(col.has(.invalid_hp_param, .warning));
+        try std.testing.expect(col.has(.malformed_hp_outer, .warning));
+    }
+
+    // 4. hp="cipher" and HP-Outer on Child 0 of unencrypted multipart/signed warn
+    {
+        const doc = try doclib.Document.create(std.testing.allocator, .multipart);
+        defer doc.destroy();
+        try doc.root.addHeader("MIME-Version", "1.0");
+        try doc.root.addHeader("Content-Type", "multipart/signed; boundary=\"b1\"; protocol=\"application/pkcs7-signature\"; micalg=sha-256");
+        try doc.root.setBoundary("b1");
+
+        const c0 = try doc.createPart(.leaf);
+        try c0.addHeader("Content-Type", "text/plain; hp=\"cipher\"");
+        try c0.addHeader("HP-Outer", "Subject: [...]");
+        try c0.setBodyRaw("hello", .seven_bit);
+        try doc.root.insertChild(0, c0);
+
+        const c1 = try doc.createPart(.leaf);
+        try c1.addHeader("Content-Type", "application/pkcs7-signature");
+        try c1.setBodyRaw("YWJj", .base64);
+        try doc.root.insertChild(1, c1);
+
+        var col = DiagCollector{};
+        const res = validateDoc(doc, &DiagCollector.cb, &col);
+        try std.testing.expect(res.err == null);
+        try std.testing.expect(col.has(.invalid_hp_param, .warning));
+        try std.testing.expect(col.has(.malformed_hp_outer, .warning));
+    }
 }
