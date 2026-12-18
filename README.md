@@ -146,6 +146,13 @@ Build outputs in `zig-out/`:
 - `zig-out/lib/libpanto.a` (static) and `zig-out/lib/libpanto.{dylib,so,dll}` (shared)
 - `zig-out/lib/pkgconfig/libpanto.pc`
 
+### Examples
+
+```sh
+# Build example binaries into zig-out/bin/
+zig build examples
+```
+
 ### Linking from C
 
 Directly against the static library:

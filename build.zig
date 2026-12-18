@@ -116,24 +116,42 @@ pub fn build(b: *std.Build) void {
     abi_layout_tests.root_module.linkLibrary(lib);
     const run_abi_layout_tests = b.addRunArtifact(abi_layout_tests);
 
-    const c_smoke = b.addExecutable(.{
-        .name = "c_smoke",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    c_smoke.root_module.addCSourceFile(.{
-        .file = b.path("test/c_smoke.c"),
-        .flags = if (linkage == .static)
-            &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DPANTO_STATIC" }
-        else
-            &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic" },
-    });
-    c_smoke.root_module.addIncludePath(b.path("include"));
-    c_smoke.root_module.addIncludePath(wf.getDirectory());
-    c_smoke.root_module.linkLibrary(lib);
+    const c_flags: []const []const u8 = if (linkage == .static)
+        &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DPANTO_STATIC" }
+    else
+        &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic" };
+
+    const addCExe = struct {
+        fn buildExe(
+            builder: *std.Build,
+            exe_name: []const u8,
+            c_path: []const u8,
+            flags: []const []const u8,
+            resolved_target: std.Build.ResolvedTarget,
+            opt: std.builtin.OptimizeMode,
+            gen_dir: std.Build.LazyPath,
+            panto_lib: *std.Build.Step.Compile,
+        ) *std.Build.Step.Compile {
+            const exe = builder.addExecutable(.{
+                .name = exe_name,
+                .root_module = builder.createModule(.{
+                    .target = resolved_target,
+                    .optimize = opt,
+                    .link_libc = true,
+                }),
+            });
+            exe.root_module.addCSourceFile(.{
+                .file = builder.path(c_path),
+                .flags = flags,
+            });
+            exe.root_module.addIncludePath(builder.path("include"));
+            exe.root_module.addIncludePath(gen_dir);
+            exe.root_module.linkLibrary(panto_lib);
+            return exe;
+        }
+    }.buildExe;
+
+    const c_smoke = addCExe(b, "c_smoke", "test/c_smoke.c", c_flags, target, optimize, wf.getDirectory(), lib);
     const run_c_smoke = b.addRunArtifact(c_smoke);
 
     const test_step = b.step("test", "Run tests");
@@ -142,6 +160,35 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_zig_api_tests.step);
     test_step.dependOn(&run_abi_layout_tests.step);
     test_step.dependOn(&run_c_smoke.step);
+
+    const compose_example = addCExe(b, "example-compose_with_attachments", "examples/compose_with_attachments.c", c_flags, target, optimize, wf.getDirectory(), lib);
+    const smime_c_example = addCExe(b, "example-smime_workflow_c", "examples/smime_workflow.c", c_flags, target, optimize, wf.getDirectory(), lib);
+
+    const smime_zig_example = b.addExecutable(.{
+        .name = "example-smime_workflow_zig",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/smime_workflow.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "libpanto", .module = mod },
+            },
+        }),
+    });
+
+    const install_compose_example = b.addInstallArtifact(compose_example, .{});
+    const install_smime_c_example = b.addInstallArtifact(smime_c_example, .{});
+    const install_smime_zig_example = b.addInstallArtifact(smime_zig_example, .{});
+
+    // Ensure every example continues to compile under `zig build test` without noisy stdout.
+    test_step.dependOn(&compose_example.step);
+    test_step.dependOn(&smime_c_example.step);
+    test_step.dependOn(&smime_zig_example.step);
+
+    const examples_step = b.step("examples", "Build example binaries into zig-out/bin");
+    examples_step.dependOn(&install_compose_example.step);
+    examples_step.dependOn(&install_smime_c_example.step);
+    examples_step.dependOn(&install_smime_zig_example.step);
 
     addReleaseStep(b, version, options, version_header, pc_file);
 }
